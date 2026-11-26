@@ -1,5 +1,4 @@
 import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import {
   Transaction,
   SalaryAdvance,
@@ -8,9 +7,586 @@ import {
   BorrowingRepayment,
   Lending,
   LendingCollection,
+  Account,
 } from '../types/finance';
 import { formatDate } from './formatters';
 import { getSavedUserProfile } from '../lib/supabase';
+
+// ============================================================================
+// HIGH-DPI CANVAS PDF ENGINE (Full Native Bengali + English Script Shaping)
+// ============================================================================
+// Standard jsPDF fonts (Helvetica/Times) corrupt Bengali Unicode characters and
+// even embedded TTFs lack HarfBuzz OpenType shaping for Bengali conjuncts.
+// Rendering pages via high-DPI HTML5 Canvas uses the browser's native HarfBuzz
+// shaping engine for crisp, properly-shaped Bengali & English on every device,
+// both online and offline (PWA).
+
+const PAGE_W_MM = 210;
+const PAGE_H_MM = 297;
+const PX_PER_MM = 8; // 1680 x 2376 px (~203 DPI crisp A4)
+const MARGIN_X_MM = 14;
+const CONTENT_W_MM = PAGE_W_MM - MARGIN_X_MM * 2; // 182mm
+const FOOTER_SAFE_MM = 16;
+
+const PDF_FONT_FAMILY =
+  "'Plus Jakarta Sans', 'Noto Sans Bengali', 'Hind Siliguri', 'SolaimanLipi', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+
+function mm(val: number): number {
+  return val * PX_PER_MM;
+}
+
+function pt(val: number): number {
+  // 1pt = 0.3528mm -> scaled to px
+  return val * 0.3528 * PX_PER_MM;
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function wrapText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidthPx: number
+): string[] {
+  const raw = String(text ?? '').replace(/\r/g, '');
+  if (!raw) return [''];
+
+  const paragraphs = raw.split('\n');
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    if (!para) {
+      lines.push('');
+      continue;
+    }
+    const words = para.split(/\s+/);
+    let current = '';
+
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidthPx) {
+        current = candidate;
+      } else {
+        if (current) {
+          lines.push(current);
+          current = '';
+        }
+        // Handle single long token wider than cell
+        if (ctx.measureText(word).width > maxWidthPx) {
+          let chunk = '';
+          for (const ch of Array.from(word)) {
+            const nextChunk = chunk + ch;
+            if (ctx.measureText(nextChunk).width > maxWidthPx && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk = nextChunk;
+            }
+          }
+          current = chunk;
+        } else {
+          current = word;
+        }
+      }
+    }
+    if (current) {
+      lines.push(current);
+    }
+  }
+
+  return lines.length > 0 ? lines : [''];
+}
+
+async function ensureFontsLoaded(): Promise<void> {
+  try {
+    if (typeof document !== 'undefined' && document.fonts) {
+      await Promise.race([
+        Promise.all([
+          document.fonts.ready,
+          document.fonts.load("400 16px 'Noto Sans Bengali'").catch(() => {}),
+          document.fonts.load("700 16px 'Noto Sans Bengali'").catch(() => {}),
+        ]),
+        new Promise((resolve) => setTimeout(resolve, 450)),
+      ]);
+    }
+  } catch {
+    // Ignore font loading errors in offline mode; browser fallback fonts handle Bengali cleanly
+  }
+}
+
+function getDhakaTimestamp(): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(new Date());
+}
+
+function formatCurrency(amount: number): string {
+  return (
+    '৳' +
+    Number(amount || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 2,
+    })
+  );
+}
+
+interface TableColumn {
+  header: string;
+  widthMm: number | 'auto';
+  align?: 'left' | 'right' | 'center';
+  bold?: boolean;
+  color?: string;
+}
+
+interface KPICardItem {
+  label: string;
+  value: string;
+  color: string;
+}
+
+class CanvasPDFBuilder {
+  private pages: HTMLCanvasElement[] = [];
+  private ctx!: CanvasRenderingContext2D;
+  private cursorY = 0; // in mm
+
+  constructor() {
+    this.addPage();
+  }
+
+  private addPage() {
+    const canvas = document.createElement('canvas');
+    canvas.width = mm(PAGE_W_MM);
+    canvas.height = mm(PAGE_H_MM);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+    // Crisp white A4 background
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    this.pages.push(canvas);
+    this.ctx = ctx;
+    this.cursorY = 14;
+  }
+
+  private ensureSpace(heightMm: number) {
+    if (this.cursorY + heightMm > PAGE_H_MM - FOOTER_SAFE_MM) {
+      this.addPage();
+    }
+  }
+
+  private setFont(sizePt: number, weight: '400' | '600' | '700' = '400') {
+    this.ctx.font = `${weight} ${pt(sizePt)}px ${PDF_FONT_FAMILY}`;
+  }
+
+  drawHeaderBanner(opts: {
+    subtitle: string;
+    subtitleColor?: string;
+    accentColor: string;
+    rightTitle?: string;
+    rightMeta: string;
+  }) {
+    const bannerH = 30;
+    const ctx = this.ctx;
+
+    // Slate-900 header background
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, mm(PAGE_W_MM), mm(bannerH));
+
+    // Bottom 2mm accent bar
+    ctx.fillStyle = opts.accentColor;
+    ctx.fillRect(0, mm(bannerH - 2), mm(PAGE_W_MM), mm(2));
+
+    // Left: Brand title
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    this.setFont(15, '700');
+    ctx.fillText('MY FINANCE MANAGER', mm(MARGIN_X_MM), mm(12));
+
+    // Left: Report subtitle (supports Bengali + English)
+    ctx.fillStyle = opts.subtitleColor || '#cbd5e1';
+    this.setFont(8.8, '600');
+    ctx.fillText(opts.subtitle, mm(MARGIN_X_MM), mm(19.5));
+
+    // Right: Account Holder & BST timestamp
+    ctx.textAlign = 'right';
+    if (opts.rightTitle) {
+      ctx.fillStyle = '#ffffff';
+      this.setFont(8.5, '700');
+      ctx.fillText(opts.rightTitle, mm(PAGE_W_MM - MARGIN_X_MM), mm(12));
+    }
+
+    ctx.fillStyle = '#94a3b8';
+    this.setFont(7.5, '400');
+    ctx.fillText(opts.rightMeta, mm(PAGE_W_MM - MARGIN_X_MM), mm(19.5));
+
+    ctx.textAlign = 'left';
+    this.cursorY = bannerH + 6;
+  }
+
+  drawKPICards(cards: KPICardItem[]) {
+    const boxH = 24;
+    this.ensureSpace(boxH + 4);
+    const ctx = this.ctx;
+    const startY = this.cursorY;
+
+    drawRoundedRectPath(
+      ctx,
+      mm(MARGIN_X_MM),
+      mm(startY),
+      mm(CONTENT_W_MM),
+      mm(boxH),
+      mm(2.2)
+    );
+    ctx.fillStyle = '#f8fafc';
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.stroke();
+
+    const colW = CONTENT_W_MM / cards.length;
+    cards.forEach((card, i) => {
+      const cellX = MARGIN_X_MM + i * colW + 4;
+      const maxW = mm(colW - 6);
+
+      // Subtle vertical divider between KPI columns
+      if (i > 0) {
+        ctx.beginPath();
+        ctx.moveTo(mm(MARGIN_X_MM + i * colW), mm(startY + 4));
+        ctx.lineTo(mm(MARGIN_X_MM + i * colW), mm(startY + boxH - 4));
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = '#64748b';
+      this.setFont(7.2, '700');
+      const labelLines = wrapText(ctx, card.label, maxW);
+      ctx.fillText(labelLines[0], mm(cellX), mm(startY + 8));
+
+      ctx.fillStyle = card.color;
+      this.setFont(11, '700');
+      const valLines = wrapText(ctx, card.value, maxW);
+      ctx.fillText(valLines[0], mm(cellX), mm(startY + 17.5));
+    });
+
+    this.cursorY = startY + boxH + 6;
+  }
+
+  drawSectionTitle(title: string) {
+    this.ensureSpace(14);
+    const ctx = this.ctx;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#0f172a';
+    this.setFont(9.8, '700');
+    ctx.fillText(title, mm(MARGIN_X_MM), mm(this.cursorY + 3));
+    this.cursorY += 6;
+  }
+
+  drawTable(opts: {
+    columns: TableColumn[];
+    rows: string[][];
+    footerRow?: string[];
+    headerBg?: string;
+    footerTextColor?: string;
+    fontSizePt?: number;
+  }) {
+    const fontSize = opts.fontSizePt ?? 7.6;
+    const lineHeightMm = fontSize * 0.46 + 0.5;
+    const padXMm = 1.8;
+    const padYMm = 2.0;
+
+    // Resolve column widths in mm
+    let fixedSum = 0;
+    let autoCount = 0;
+    for (const c of opts.columns) {
+      if (c.widthMm === 'auto') autoCount++;
+      else fixedSum += c.widthMm;
+    }
+    const autoW = autoCount > 0 ? Math.max(18, (CONTENT_W_MM - fixedSum) / autoCount) : 0;
+    const colWidthsMm = opts.columns.map((c) => (c.widthMm === 'auto' ? autoW : c.widthMm));
+
+    // Helper to measure & draw a single row
+    const measureRow = (
+      cells: string[],
+      isHeader: boolean,
+      isFooter: boolean
+    ): { heightMm: number; wrappedCells: string[][] } => {
+      this.setFont(
+        isHeader ? fontSize + 0.2 : fontSize,
+        isHeader || isFooter ? '700' : '400'
+      );
+      let maxLines = 1;
+      const wrappedCells = cells.map((cellText, ci) => {
+        if (!isHeader && !isFooter && opts.columns[ci].bold) {
+          this.setFont(fontSize, '700');
+        } else {
+          this.setFont(isHeader ? fontSize + 0.2 : fontSize, isHeader || isFooter ? '700' : '400');
+        }
+        const availW = Math.max(mm(4), mm(colWidthsMm[ci] - padXMm * 2));
+        const wrapped = wrapText(this.ctx, cellText, availW);
+        if (wrapped.length > maxLines) maxLines = wrapped.length;
+        return wrapped;
+      });
+      const heightMm = Math.max(6.8, maxLines * lineHeightMm + padYMm * 2);
+      return { heightMm, wrappedCells };
+    };
+
+    const drawRow = (
+      wrappedCells: string[][],
+      heightMm: number,
+      style: {
+        bgColor: string;
+        defaultTextColor: string;
+        isHeader?: boolean;
+        isFooter?: boolean;
+      }
+    ) => {
+      const ctx = this.ctx;
+      const startY = this.cursorY;
+      let curX = MARGIN_X_MM;
+
+      // Row background
+      ctx.fillStyle = style.bgColor;
+      ctx.fillRect(mm(MARGIN_X_MM), mm(startY), mm(CONTENT_W_MM), mm(heightMm));
+
+      // Cells
+      wrappedCells.forEach((lines, ci) => {
+        const col = opts.columns[ci];
+        const wMm = colWidthsMm[ci];
+
+        // Cell border
+        ctx.strokeStyle = style.isHeader ? '#334155' : '#e2e8f0';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(mm(curX), mm(startY), mm(wMm), mm(heightMm));
+
+        // Font & color
+        const isBold = Boolean(style.isHeader || style.isFooter || col.bold);
+        this.setFont(style.isHeader ? fontSize + 0.2 : fontSize, isBold ? '700' : '400');
+        ctx.fillStyle =
+          style.isHeader
+            ? '#ffffff'
+            : style.isFooter
+            ? opts.footerTextColor || '#0f172a'
+            : col.color || style.defaultTextColor;
+
+        const align = style.isFooter && ci > 0 && lines[0] !== '' && ci === opts.columns.length - 1
+          ? col.align || 'right'
+          : col.align || 'left';
+
+        ctx.textAlign = align;
+        ctx.textBaseline = 'middle';
+
+        const totalTextH = lines.length * lineHeightMm;
+        const firstLineCenterY = startY + (heightMm - totalTextH) / 2 + lineHeightMm / 2;
+
+        let textX = curX + padXMm;
+        if (align === 'center') textX = curX + wMm / 2;
+        else if (align === 'right') textX = curX + wMm - padXMm;
+
+        lines.forEach((line, li) => {
+          ctx.fillText(line, mm(textX), mm(firstLineCenterY + li * lineHeightMm));
+        });
+
+        curX += wMm;
+      });
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      this.cursorY = startY + heightMm;
+    };
+
+    // Draw header
+    const headerMeasured = measureRow(
+      opts.columns.map((c) => c.header),
+      true,
+      false
+    );
+    this.ensureSpace(headerMeasured.heightMm + 8);
+    drawRow(headerMeasured.wrappedCells, headerMeasured.heightMm, {
+      bgColor: opts.headerBg || '#1e293b',
+      defaultTextColor: '#ffffff',
+      isHeader: true,
+    });
+
+    // Draw body rows with automatic pagination & repeated table header
+    opts.rows.forEach((rowCells, idx) => {
+      const measured = measureRow(rowCells, false, false);
+      if (this.cursorY + measured.heightMm > PAGE_H_MM - FOOTER_SAFE_MM) {
+        this.addPage();
+        drawRow(headerMeasured.wrappedCells, headerMeasured.heightMm, {
+          bgColor: opts.headerBg || '#1e293b',
+          defaultTextColor: '#ffffff',
+          isHeader: true,
+        });
+      }
+      drawRow(measured.wrappedCells, measured.heightMm, {
+        bgColor: idx % 2 === 1 ? '#f8fafc' : '#ffffff',
+        defaultTextColor: '#1e293b',
+      });
+    });
+
+    // Draw footer row if provided
+    if (opts.footerRow) {
+      const footMeasured = measureRow(opts.footerRow, false, true);
+      if (this.cursorY + footMeasured.heightMm > PAGE_H_MM - FOOTER_SAFE_MM) {
+        this.addPage();
+      }
+      drawRow(footMeasured.wrappedCells, footMeasured.heightMm, {
+        bgColor: '#f1f5f9',
+        defaultTextColor: opts.footerTextColor || '#0f172a',
+        isFooter: true,
+      });
+    }
+
+    this.cursorY += 7;
+  }
+
+  drawCalloutBox(opts: {
+    text: string;
+    bgColor: string;
+    borderColor: string;
+    textColor?: string;
+  }) {
+    const ctx = this.ctx;
+    this.setFont(8.4, '700');
+    const lines = wrapText(ctx, opts.text, mm(CONTENT_W_MM - 10));
+    const boxH = Math.max(13, lines.length * 4.5 + 6);
+    this.ensureSpace(boxH + 4);
+
+    const startY = this.cursorY;
+    drawRoundedRectPath(
+      ctx,
+      mm(MARGIN_X_MM),
+      mm(startY),
+      mm(CONTENT_W_MM),
+      mm(boxH),
+      mm(1.8)
+    );
+    ctx.fillStyle = opts.bgColor;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = opts.borderColor;
+    ctx.stroke();
+
+    ctx.fillStyle = opts.textColor || '#0f172a';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const totalH = lines.length * 4.5;
+    const firstY = startY + (boxH - totalH) / 2 + 2.25;
+    lines.forEach((line, i) => {
+      ctx.fillText(line, mm(PAGE_W_MM / 2), mm(firstY + i * 4.5));
+    });
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    this.cursorY = startY + boxH + 6;
+  }
+
+  drawSignatures(opts: {
+    leftTitle: string;
+    leftSub: string;
+    rightTitle: string;
+    rightSub: string;
+  }) {
+    this.ensureSpace(32);
+    const ctx = this.ctx;
+    const sigLineY = this.cursorY + 14;
+
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.2;
+
+    // Left signature
+    ctx.beginPath();
+    ctx.moveTo(mm(20), mm(sigLineY));
+    ctx.lineTo(mm(75), mm(sigLineY));
+    ctx.stroke();
+
+    // Right signature
+    ctx.beginPath();
+    ctx.moveTo(mm(PAGE_W_MM - 75), mm(sigLineY));
+    ctx.lineTo(mm(PAGE_W_MM - 20), mm(sigLineY));
+    ctx.stroke();
+
+    ctx.fillStyle = '#64748b';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    this.setFont(8, '600');
+    ctx.fillText(opts.leftTitle, mm(47.5), mm(sigLineY + 5));
+    ctx.fillText(opts.rightTitle, mm(PAGE_W_MM - 47.5), mm(sigLineY + 5));
+
+    this.setFont(7.6, '400');
+    ctx.fillText(opts.leftSub, mm(47.5), mm(sigLineY + 9.2));
+    ctx.fillText(opts.rightSub, mm(PAGE_W_MM - 47.5), mm(sigLineY + 9.2));
+
+    ctx.textAlign = 'left';
+    this.cursorY = sigLineY + 14;
+  }
+
+  save(fileName: string, footerLabel: string) {
+    const totalPages = this.pages.length;
+    const doc = new jsPDF({
+      orientation: 'portrait',
+      unit: 'mm',
+      format: 'a4',
+      compress: true,
+    });
+
+    this.pages.forEach((canvas, idx) => {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'alphabetic';
+        ctx.font = `400 ${pt(7.5)}px ${PDF_FONT_FAMILY}`;
+        ctx.fillText(
+          `Page ${idx + 1} of ${totalPages} · ${footerLabel}`,
+          mm(PAGE_W_MM / 2),
+          mm(PAGE_H_MM - 6)
+        );
+      }
+
+      if (idx > 0) doc.addPage();
+      const imgData = canvas.toDataURL('image/png');
+      doc.addImage(imgData, 'PNG', 0, 0, PAGE_W_MM, PAGE_H_MM, undefined, 'FAST');
+    });
+
+    doc.save(fileName);
+  }
+}
+
+// ============================================================================
+// 1. OFFICE EXPENSES & REIMBURSEMENT REPORT PDF
+// ============================================================================
 
 export interface PDFExportOptions {
   periodTitle?: string;
@@ -19,110 +595,31 @@ export interface PDFExportOptions {
   pendingReimbursement: number;
 }
 
-/**
- * Format numbers as BDT string for PDF output
- */
-function formatCurrency(amount: number): string {
-  return 'BDT ' + Number(amount || 0).toLocaleString('en-US', {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 2,
-  });
-}
-
-/**
- * Generates and downloads a clean, branded PDF report for Office Expenses
- */
-export function exportOfficeExpensesToPDF(
+export async function exportOfficeExpensesToPDF(
   expenses: Transaction[],
   summary: PDFExportOptions
 ) {
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
+  await ensureFontsLoaded();
+  const profile = getSavedUserProfile();
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
+
+  builder.drawHeaderBanner({
+    subtitle: 'OFFICE EXPENSES & REIMBURSEMENT REPORT (অফিস খরচ ও বিল রিপোর্ট)',
+    subtitleColor: '#fde68a',
+    accentColor: '#d97706',
+    rightTitle: profile.name ? `Account: ${profile.name}` : undefined,
+    rightMeta: `Generated: ${generatedAt} (BST)`,
   });
 
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const now = new Date();
-  
-  // Format current date & time in Dhaka timezone (UTC+6)
-  const generatedAt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Dhaka',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  }).format(now);
+  builder.drawKPICards([
+    { label: 'TOTAL OFFICE EXPENSES', value: formatCurrency(summary.totalExpense), color: '#d97706' },
+    { label: 'TOTAL REIMBURSED', value: formatCurrency(summary.totalReimbursed), color: '#059669' },
+    { label: 'PENDING RECEIVABLE', value: formatCurrency(summary.pendingReimbursement), color: '#e11d48' },
+    { label: 'REPORT PERIOD', value: summary.periodTitle || 'All Time', color: '#1e293b' },
+  ]);
 
-  // 1. Header Banner
-  doc.setFillColor(15, 23, 42); // slate-900
-  doc.rect(0, 0, pageWidth, 28, 'F');
-
-  // Brand Name
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(16);
-  doc.setFont('helvetica', 'bold');
-  doc.text('MY FINANCE MANAGER', 14, 12);
-
-  // Subtitle
-  doc.setFontSize(9);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(203, 213, 225); // slate-300
-  doc.text('OFFICE EXPENSES & REIMBURSEMENT REPORT', 14, 19);
-
-  // Generation Date on Right
-  doc.setFontSize(8);
-  doc.setTextColor(148, 163, 184); // slate-400
-  doc.text(`Generated: ${generatedAt} (BST)`, pageWidth - 14, 19, { align: 'right' });
-
-  // 2. Summary KPI Box
-  const summaryTop = 34;
-  doc.setFillColor(248, 250, 252); // slate-50
-  doc.setDrawColor(226, 232, 240); // slate-200
-  doc.roundedRect(14, summaryTop, pageWidth - 28, 24, 2, 2, 'FD');
-
-  const colWidth = (pageWidth - 28) / 4;
-
-  // KPI 1: Total Office Expenses
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL OFFICE EXPENSES', 18, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(217, 119, 6); // amber-600
-  doc.text(formatCurrency(summary.totalExpense), 18, summaryTop + 17);
-
-  // KPI 2: Total Reimbursed
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL REIMBURSED', 18 + colWidth, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(16, 185, 129); // emerald-500
-  doc.text(formatCurrency(summary.totalReimbursed), 18 + colWidth, summaryTop + 17);
-
-  // KPI 3: Pending Receivable
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('PENDING RECEIVABLE', 18 + colWidth * 2, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(225, 29, 72); // rose-600
-  doc.text(formatCurrency(summary.pendingReimbursement), 18 + colWidth * 2, summaryTop + 17);
-
-  // KPI 4: Period / Scope
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('REPORT PERIOD', 18 + colWidth * 3, summaryTop + 8);
-  doc.setFontSize(10);
-  doc.setTextColor(30, 41, 59);
-  doc.text(summary.periodTitle || 'All Time', 18 + colWidth * 3, summaryTop + 17);
-
-  // 3. Transactions Table
-  const tableData = expenses.map((tx, idx) => {
+  const rows = expenses.map((tx, idx) => {
     const reimbursed = Number(tx.reimbursed_amount || 0);
     const pending = Math.max(0, Number(tx.amount || 0) - reimbursed);
     return [
@@ -139,72 +636,49 @@ export function exportOfficeExpensesToPDF(
     ];
   });
 
-  autoTable(doc, {
-    startY: summaryTop + 30,
-    head: [[
-      '#',
-      'Date',
-      'Description',
-      'Category',
-      'Project',
-      'Paid Via',
-      'Amount',
-      'Reimbursed',
-      'Pending',
-      'Status',
-    ]],
-    body: tableData,
-    theme: 'grid',
-    styles: {
-      fontSize: 7.5,
-      cellPadding: 2,
-      font: 'helvetica',
-      textColor: [30, 41, 59],
-      lineColor: [226, 232, 240],
-      lineWidth: 0.2,
-    },
-    headStyles: {
-      fillColor: [30, 41, 59], // slate-800
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8,
-      halign: 'left',
-    },
-    columnStyles: {
-      0: { cellWidth: 7, halign: 'center' },
-      1: { cellWidth: 20 },
-      2: { cellWidth: 'auto' },
-      3: { cellWidth: 18 },
-      4: { cellWidth: 18 },
-      5: { cellWidth: 18 },
-      6: { cellWidth: 22, halign: 'right', fontStyle: 'bold' },
-      7: { cellWidth: 20, halign: 'right' },
-      8: { cellWidth: 20, halign: 'right', fontStyle: 'bold', textColor: [217, 119, 6] },
-      9: { cellWidth: 22, halign: 'center' },
-    },
-    alternateRowStyles: {
-      fillColor: [248, 250, 252],
-    },
-    margin: { left: 14, right: 14, bottom: 20 },
-    didDrawPage: (data) => {
-      // Footer page numbering
-      const str = 'Page ' + doc.internal.pages.length + ' · Confidential Financial Statement';
-      doc.setFontSize(7.5);
-      doc.setTextColor(148, 163, 184);
-      doc.text(
-        str,
-        pageWidth / 2,
-        doc.internal.pageSize.getHeight() - 8,
-        { align: 'center' }
-      );
-    },
+  if (rows.length === 0) {
+    rows.push(['-', '-', 'No office expense records found', '-', '-', '-', formatCurrency(0), formatCurrency(0), formatCurrency(0), '-']);
+  }
+
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 7, align: 'center' },
+      { header: 'Date', widthMm: 19 },
+      { header: 'Description', widthMm: 'auto' },
+      { header: 'Category', widthMm: 19 },
+      { header: 'Project', widthMm: 16 },
+      { header: 'Paid Via', widthMm: 15 },
+      { header: 'Amount', widthMm: 20, align: 'right', bold: true },
+      { header: 'Reimbursed', widthMm: 19, align: 'right' },
+      { header: 'Pending', widthMm: 19, align: 'right', bold: true, color: '#d97706' },
+      { header: 'Status', widthMm: 20, align: 'center' },
+    ],
+    rows,
+    footerRow: [
+      '',
+      '',
+      'Total',
+      '',
+      '',
+      '',
+      formatCurrency(summary.totalExpense),
+      formatCurrency(summary.totalReimbursed),
+      formatCurrency(summary.pendingReimbursement),
+      '',
+    ],
+    headerBg: '#1e293b',
+    footerTextColor: '#0f172a',
+    fontSizePt: 7.4,
   });
 
-  // Generate safe filename with date
-  const dateStr = now.toISOString().slice(0, 10);
+  const dateStr = new Date().toISOString().slice(0, 10);
   const fileName = `Office_Expenses_${summary.periodTitle ? summary.periodTitle.replace(/\s+/g, '_') : 'Report'}_${dateStr}.pdf`;
-  doc.save(fileName);
+  builder.save(fileName, 'Confidential Financial Statement · My Finance Manager');
 }
+
+// ============================================================================
+// 2. SALARY ADVANCE & SETTLEMENT STATEMENT PDF
+// ============================================================================
 
 export interface SalaryAdvancePDFOptions {
   employeeName?: string;
@@ -215,121 +689,38 @@ export interface SalaryAdvancePDFOptions {
   salaryMonthFilter?: string;
 }
 
-/**
- * Generates and downloads an official, professional PDF statement for Salary Advances and Adjustments.
- * Enables the employee to show exactly how much advance was received, how much was deducted,
- * and the remaining balance with complete itemized history and authorization signature blocks.
- */
-export function exportSalaryAdvanceStatementToPDF(
+export async function exportSalaryAdvanceStatementToPDF(
   advances: SalaryAdvance[],
   adjustments: SalaryAdjustment[],
   options: SalaryAdvancePDFOptions
 ) {
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
-  });
-
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const now = new Date();
-
-  // Retrieve employee details from saved profile or options
+  await ensureFontsLoaded();
   const profile = getSavedUserProfile();
   const employeeName = options.employeeName || profile.name || 'Employee';
   const employeePhone = options.employeePhone || profile.phone || '';
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
 
-  // Format date in Asia/Dhaka (UTC+6)
-  const generatedAt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Dhaka',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  }).format(now);
+  builder.drawHeaderBanner({
+    subtitle: 'SALARY ADVANCE & SETTLEMENT STATEMENT (অগ্রিম বেতন ও সমন্বয়)',
+    subtitleColor: '#a7f3d0',
+    accentColor: '#10b981',
+    rightTitle: `Employee: ${employeeName}`,
+    rightMeta: `${employeePhone ? employeePhone + ' · ' : ''}Generated: ${generatedAt} (BST)`,
+  });
 
-  // 1. Header Banner (Deep Slate with Emerald Accent)
-  doc.setFillColor(15, 23, 42); // slate-900
-  doc.rect(0, 0, pageWidth, 30, 'F');
+  builder.drawKPICards([
+    { label: 'TOTAL ADVANCE RECEIVED', value: formatCurrency(options.totalAdvanceReceived), color: '#1e293b' },
+    { label: 'TOTAL SALARY ADJUSTED', value: formatCurrency(options.totalSalaryAdjusted), color: '#059669' },
+    {
+      label: 'OUTSTANDING ADVANCE BALANCE',
+      value: formatCurrency(options.outstandingAdvance),
+      color: options.outstandingAdvance > 0 ? '#d97706' : '#059669',
+    },
+  ]);
 
-  // Emerald highlight bar
-  doc.setFillColor(16, 185, 129); // emerald-500
-  doc.rect(0, 28, pageWidth, 2, 'F');
-
-  // Brand & Document Title
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(15);
-  doc.setFont('helvetica', 'bold');
-  doc.text('MY FINANCE MANAGER', 14, 12);
-
-  doc.setFontSize(9);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(209, 250, 229); // emerald-100
-  doc.text('SALARY ADVANCE & SETTLEMENT STATEMENT', 14, 19);
-
-  // Employee & Date info on Header Right
-  doc.setFontSize(8.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(255, 255, 255);
-  doc.text(`Employee: ${employeeName}`, pageWidth - 14, 12, { align: 'right' });
-
-  doc.setFontSize(7.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(148, 163, 184); // slate-400
-  const metaLine = `${employeePhone ? employeePhone + ' · ' : ''}Generated: ${generatedAt} (BST)`;
-  doc.text(metaLine, pageWidth - 14, 19, { align: 'right' });
-
-  // 2. Summary KPI Box
-  const summaryTop = 36;
-  doc.setFillColor(248, 250, 252); // slate-50
-  doc.setDrawColor(226, 232, 240); // slate-200
-  doc.roundedRect(14, summaryTop, pageWidth - 28, 24, 2, 2, 'FD');
-
-  const colWidth = (pageWidth - 28) / 3;
-
-  // KPI 1: Total Advance Received
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL ADVANCE RECEIVED', 18, summaryTop + 8);
-  doc.setFontSize(12);
-  doc.setTextColor(30, 41, 59); // slate-800
-  doc.text(formatCurrency(options.totalAdvanceReceived), 18, summaryTop + 17);
-
-  // KPI 2: Total Salary Adjusted
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL SALARY ADJUSTED', 18 + colWidth, summaryTop + 8);
-  doc.setFontSize(12);
-  doc.setTextColor(5, 150, 105); // emerald-600
-  doc.text(formatCurrency(options.totalSalaryAdjusted), 18 + colWidth, summaryTop + 17);
-
-  // KPI 3: Outstanding Advance Balance
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('OUTSTANDING ADVANCE BALANCE', 18 + colWidth * 2, summaryTop + 8);
-  doc.setFontSize(12);
-  if (options.outstandingAdvance > 0) {
-    doc.setTextColor(217, 119, 6); // amber-600
-  } else {
-    doc.setTextColor(16, 185, 129); // emerald-500
-  }
-  doc.text(formatCurrency(options.outstandingAdvance), 18 + colWidth * 2, summaryTop + 17);
-
-  // 3. Section 1: Salary Advances Received Table
-  let currentY = summaryTop + 30;
-
-  doc.setFontSize(9.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(15, 23, 42);
-  doc.text('1. Itemized Salary Advances Received from Office', 14, currentY);
-
-  const advancesTableData = advances.map((adv, idx) => [
+  builder.drawSectionTitle('1. Itemized Salary Advances Received from Office (গৃহীত অগ্রিম বেতন)');
+  const advancesRows = advances.map((adv, idx) => [
     (idx + 1).toString(),
     formatDate(adv.date),
     adv.purpose || 'Salary Advance',
@@ -337,195 +728,79 @@ export function exportSalaryAdvanceStatementToPDF(
     adv.payment_method || 'Cash',
     formatCurrency(adv.amount),
   ]);
-
-  if (advancesTableData.length === 0) {
-    advancesTableData.push(['-', '-', 'No advances recorded', '-', '-', formatCurrency(0)]);
+  if (advancesRows.length === 0) {
+    advancesRows.push(['-', '-', 'No advances recorded', '-', '-', formatCurrency(0)]);
   }
 
-  autoTable(doc, {
-    startY: currentY + 3,
-    head: [['#', 'Date', 'Purpose / Note', 'Received From', 'Payment Method', 'Advance Amount']],
-    body: advancesTableData,
-    foot: [[
-      '',
-      '',
-      'Total Advance Received',
-      '',
-      '',
-      formatCurrency(options.totalAdvanceReceived),
-    ]],
-    theme: 'grid',
-    styles: {
-      fontSize: 8,
-      cellPadding: 2.2,
-      font: 'helvetica',
-      textColor: [30, 41, 59],
-      lineColor: [226, 232, 240],
-      lineWidth: 0.2,
-    },
-    headStyles: {
-      fillColor: [30, 41, 59],
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8,
-    },
-    footStyles: {
-      fillColor: [241, 245, 249],
-      textColor: [15, 23, 42],
-      fontStyle: 'bold',
-      fontSize: 8.5,
-      halign: 'right',
-    },
-    columnStyles: {
-      0: { cellWidth: 8, halign: 'center' },
-      1: { cellWidth: 24 },
-      2: { cellWidth: 'auto' },
-      3: { cellWidth: 32 },
-      4: { cellWidth: 24 },
-      5: { cellWidth: 28, halign: 'right', fontStyle: 'bold' },
-    },
-    alternateRowStyles: {
-      fillColor: [248, 250, 252],
-    },
-    margin: { left: 14, right: 14, bottom: 25 },
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 8, align: 'center' },
+      { header: 'Date', widthMm: 24 },
+      { header: 'Purpose / Note', widthMm: 'auto' },
+      { header: 'Received From', widthMm: 32 },
+      { header: 'Method', widthMm: 24 },
+      { header: 'Amount', widthMm: 28, align: 'right', bold: true },
+    ],
+    rows: advancesRows,
+    footerRow: ['', '', 'Total Advance Received', '', '', formatCurrency(options.totalAdvanceReceived)],
+    headerBg: '#1e293b',
   });
 
-  // 4. Section 2: Salary Deductions / Adjustments Table
-  const lastAutoTable = (doc as any).lastAutoTable;
-  currentY = lastAutoTable ? lastAutoTable.finalY + 10 : currentY + 40;
-
-  // If page would overflow, add page
-  if (currentY > pageHeight - 65) {
-    doc.addPage();
-    currentY = 20;
-  }
-
-  doc.setFontSize(9.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(15, 23, 42);
-  doc.text('2. Monthly Salary Deductions & Payroll Adjustments', 14, currentY);
-
-  const adjustmentsTableData = adjustments.map((adj, idx) => [
+  builder.drawSectionTitle('2. Monthly Salary Deductions & Payroll Adjustments (বেতন থেকে সমন্বয়)');
+  const adjRows = adjustments.map((adj, idx) => [
     (idx + 1).toString(),
     formatDate(adj.adjustment_date),
     adj.salary_month || '-',
     adj.notes || 'Monthly salary adjustment',
     formatCurrency(adj.amount),
   ]);
-
-  if (adjustmentsTableData.length === 0) {
-    adjustmentsTableData.push(['-', '-', 'No monthly deductions recorded yet', '-', formatCurrency(0)]);
+  if (adjRows.length === 0) {
+    adjRows.push(['-', '-', 'No monthly deductions recorded yet', '-', formatCurrency(0)]);
   }
 
-  autoTable(doc, {
-    startY: currentY + 3,
-    head: [['#', 'Adjustment Date', 'Salary Month', 'Notes / Voucher Ref', 'Deducted Amount']],
-    body: adjustmentsTableData,
-    foot: [[
-      '',
-      '',
-      'Total Salary Adjusted',
-      '',
-      formatCurrency(options.totalSalaryAdjusted),
-    ]],
-    theme: 'grid',
-    styles: {
-      fontSize: 8,
-      cellPadding: 2.2,
-      font: 'helvetica',
-      textColor: [30, 41, 59],
-      lineColor: [226, 232, 240],
-      lineWidth: 0.2,
-    },
-    headStyles: {
-      fillColor: [5, 150, 105], // emerald-600
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8,
-    },
-    footStyles: {
-      fillColor: [241, 245, 249],
-      textColor: [5, 150, 105],
-      fontStyle: 'bold',
-      fontSize: 8.5,
-      halign: 'right',
-    },
-    columnStyles: {
-      0: { cellWidth: 8, halign: 'center' },
-      1: { cellWidth: 28 },
-      2: { cellWidth: 35 },
-      3: { cellWidth: 'auto' },
-      4: { cellWidth: 32, halign: 'right', fontStyle: 'bold' },
-    },
-    alternateRowStyles: {
-      fillColor: [248, 250, 252],
-    },
-    margin: { left: 14, right: 14, bottom: 35 },
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 8, align: 'center' },
+      { header: 'Date', widthMm: 26 },
+      { header: 'Salary Month', widthMm: 34 },
+      { header: 'Notes / Voucher Ref', widthMm: 'auto' },
+      { header: 'Deducted', widthMm: 32, align: 'right', bold: true },
+    ],
+    rows: adjRows,
+    footerRow: ['', '', 'Total Salary Adjusted', '', formatCurrency(options.totalSalaryAdjusted)],
+    headerBg: '#059669',
+    footerTextColor: '#059669',
   });
 
-  // 5. Net Settlement Summary & Signatures Block
-  const finalTable = (doc as any).lastAutoTable;
-  let signatureY = finalTable ? finalTable.finalY + 12 : currentY + 35;
+  const statusNote =
+    options.outstandingAdvance > 0
+      ? `NET REMAINING ADVANCE OWED TO COMPANY: ${formatCurrency(options.outstandingAdvance)} (Payable from subsequent salary)`
+      : 'ALL ADVANCES FULLY SETTLED & RECONCILED. NO OUTSTANDING BALANCE.';
 
-  if (signatureY > pageHeight - 45) {
-    doc.addPage();
-    signatureY = 25;
-  }
+  builder.drawCalloutBox({
+    text: statusNote,
+    bgColor: options.outstandingAdvance > 0 ? '#fef3c7' : '#ecfdf5',
+    borderColor: options.outstandingAdvance > 0 ? '#f59e0b' : '#10b981',
+    textColor: '#0f172a',
+  });
 
-  // Net Balance Callout Box
-  doc.setFillColor(options.outstandingAdvance > 0 ? 254 : 240, options.outstandingAdvance > 0 ? 243 : 253, options.outstandingAdvance > 0 ? 199 : 244); // amber-50 or emerald-50
-  doc.setDrawColor(options.outstandingAdvance > 0 ? 245 : 167, options.outstandingAdvance > 0 ? 158 : 243, options.outstandingAdvance > 0 ? 11 : 208); // amber-500 or emerald-500
-  doc.roundedRect(14, signatureY, pageWidth - 28, 14, 1.5, 1.5, 'FD');
+  builder.drawSignatures({
+    leftTitle: 'Employee Signature',
+    leftSub: employeeName,
+    rightTitle: 'Authorized Office Accounts / HR',
+    rightSub: 'Signature & Date',
+  });
 
-  doc.setFontSize(8.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(15, 23, 42);
-  const statusNote = options.outstandingAdvance > 0
-    ? `NET REMAINING ADVANCE OWED TO COMPANY: ${formatCurrency(options.outstandingAdvance)} (Payable from subsequent salary)`
-    : 'ALL ADVANCES FULLY SETTLED & RECONCILED. NO OUTSTANDING BALANCE.';
-  doc.text(statusNote, pageWidth / 2, signatureY + 8.5, { align: 'center' });
-
-  // Signature Block
-  const sigLineY = signatureY + 28;
-  if (sigLineY <= pageHeight - 15) {
-    doc.setFontSize(8);
-    doc.setTextColor(100, 116, 139);
-    doc.setFont('helvetica', 'normal');
-
-    // Employee Signature
-    doc.line(20, sigLineY, 75, sigLineY);
-    doc.text('Employee Signature', 47.5, sigLineY + 5, { align: 'center' });
-    doc.text(employeeName, 47.5, sigLineY + 9, { align: 'center' });
-
-    // Approver / Accounts Signature
-    doc.line(pageWidth - 75, sigLineY, pageWidth - 20, sigLineY);
-    doc.text('Authorized Office Accounts / HR', pageWidth - 47.5, sigLineY + 5, { align: 'center' });
-    doc.text('Signature & Date', pageWidth - 47.5, sigLineY + 9, { align: 'center' });
-  }
-
-  // Footer for each page
-  const totalPages = doc.internal.pages.length - 1;
-  for (let i = 1; i <= totalPages; i++) {
-    doc.setPage(i);
-    doc.setFontSize(7.5);
-    doc.setTextColor(148, 163, 184);
-    doc.text(
-      `Page ${i} of ${totalPages} · Official Salary Advance & Adjustment Statement · Confidential`,
-      pageWidth / 2,
-      pageHeight - 6,
-      { align: 'center' }
-    );
-  }
-
-  // Safe filename
-  const dateStr = now.toISOString().slice(0, 10);
-  const cleanName = employeeName.replace(/[^a-zA-Z0-9]/g, '_');
-  const fileName = `Salary_Advance_Statement_${cleanName}_${dateStr}.pdf`;
-  doc.save(fileName);
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const cleanName = employeeName.replace(/[^a-zA-Z0-9]/g, '_') || 'Employee';
+  builder.save(
+    `Salary_Advance_Statement_${cleanName}_${dateStr}.pdf`,
+    'Official Salary Advance & Adjustment Statement · Confidential'
+  );
 }
 
 // ============================================================================
-// LOANS & DEBTS HUB PDF EXPORTS
+// 3. MONEY LENT REPORT PDF (ধার দেওয়া হিসাব)
 // ============================================================================
 
 export interface MoneyLentPDFOptions {
@@ -535,116 +810,33 @@ export interface MoneyLentPDFOptions {
   remainingReceivable: number;
 }
 
-/**
- * Generates and downloads Money Lent Report (যে টাকা আমি অন্যকে ধার দিয়েছি)
- * Displays itemized money lent records, collection history, and outstanding receivables.
- */
-export function exportMoneyLentReportToPDF(
+export async function exportMoneyLentReportToPDF(
   records: Lending[],
   collections: LendingCollection[],
   options: MoneyLentPDFOptions
 ) {
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
+  await ensureFontsLoaded();
+  const profile = getSavedUserProfile();
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
+
+  builder.drawHeaderBanner({
+    subtitle: 'MONEY LENT REPORT & RECEIVABLES STATEMENT (ধার দেওয়া হিসাব)',
+    subtitleColor: '#bfdbfe',
+    accentColor: '#2563eb',
+    rightTitle: `Account Holder: ${profile.name || 'Owner'}`,
+    rightMeta: `${profile.phone ? profile.phone + ' · ' : ''}Generated: ${generatedAt} (BST)`,
   });
 
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const now = new Date();
-  const profile = getSavedUserProfile();
+  builder.drawKPICards([
+    { label: 'TOTAL MONEY LENT', value: formatCurrency(options.totalLent), color: '#2563eb' },
+    { label: 'TOTAL COLLECTED BACK', value: formatCurrency(options.totalCollected), color: '#059669' },
+    { label: 'REMAINING RECEIVABLE', value: formatCurrency(options.remainingReceivable), color: '#d97706' },
+    { label: 'FILTERED PERIOD', value: options.periodTitle || 'All Records', color: '#1e293b' },
+  ]);
 
-  const generatedAt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Dhaka',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  }).format(now);
-
-  // 1. Header Banner (Deep Slate with Blue Accent for Lent Money)
-  doc.setFillColor(15, 23, 42); // slate-900
-  doc.rect(0, 0, pageWidth, 30, 'F');
-
-  doc.setFillColor(37, 99, 235); // blue-600
-  doc.rect(0, 28, pageWidth, 2, 'F');
-
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(15);
-  doc.setFont('helvetica', 'bold');
-  doc.text('MY FINANCE MANAGER', 14, 12);
-
-  doc.setFontSize(9);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(191, 219, 254); // blue-200
-  doc.text('MONEY LENT REPORT & RECEIVABLES STATEMENT (ধার দেওয়া হিসাব)', 14, 19);
-
-  doc.setFontSize(8.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(255, 255, 255);
-  doc.text(`Account Holder: ${profile.name || 'Owner'}`, pageWidth - 14, 12, { align: 'right' });
-
-  doc.setFontSize(7.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(148, 163, 184);
-  const metaLine = `${profile.phone ? profile.phone + ' · ' : ''}Generated: ${generatedAt} (BST)`;
-  doc.text(metaLine, pageWidth - 14, 19, { align: 'right' });
-
-  // 2. Summary KPI Box
-  const summaryTop = 36;
-  doc.setFillColor(248, 250, 252);
-  doc.setDrawColor(226, 232, 240);
-  doc.roundedRect(14, summaryTop, pageWidth - 28, 24, 2, 2, 'FD');
-
-  const colWidth = (pageWidth - 28) / 4;
-
-  // KPI 1: Total Lent
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL MONEY LENT', 18, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(37, 99, 235); // blue-600
-  doc.text(formatCurrency(options.totalLent), 18, summaryTop + 17);
-
-  // KPI 2: Total Collected Back
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL COLLECTED BACK', 18 + colWidth, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(5, 150, 105); // emerald-600
-  doc.text(formatCurrency(options.totalCollected), 18 + colWidth, summaryTop + 17);
-
-  // KPI 3: Remaining Receivable
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('REMAINING RECEIVABLE', 18 + colWidth * 2, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(217, 119, 6); // amber-600
-  doc.text(formatCurrency(options.remainingReceivable), 18 + colWidth * 2, summaryTop + 17);
-
-  // KPI 4: Scope / Filter
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('FILTERED PERIOD', 18 + colWidth * 3, summaryTop + 8);
-  doc.setFontSize(9.5);
-  doc.setTextColor(30, 41, 59);
-  doc.text(options.periodTitle || 'All Records', 18 + colWidth * 3, summaryTop + 17);
-
-  // 3. Section 1: Itemized Money Lent Table
-  let currentY = summaryTop + 30;
-  doc.setFontSize(9.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(15, 23, 42);
-  doc.text('1. Itemized Money Lent Records (যে টাকা অন্যকে ধার দেওয়া হয়েছে)', 14, currentY);
-
-  const tableData = records.map((l, idx) => {
+  builder.drawSectionTitle('1. Itemized Money Lent Records (যে টাকা অন্যকে ধার দেওয়া হয়েছে)');
+  const rows = records.map((l, idx) => {
     const remaining = Math.max(0, l.amount - (l.collected_amount || 0));
     return [
       (idx + 1).toString(),
@@ -658,26 +850,24 @@ export function exportMoneyLentReportToPDF(
       l.status,
     ];
   });
-
-  if (tableData.length === 0) {
-    tableData.push(['-', '-', 'No money lent records found', '-', '-', formatCurrency(0), formatCurrency(0), formatCurrency(0), '-']);
+  if (rows.length === 0) {
+    rows.push(['-', '-', 'No money lent records found', '-', '-', formatCurrency(0), formatCurrency(0), formatCurrency(0), '-']);
   }
 
-  autoTable(doc, {
-    startY: currentY + 3,
-    head: [[
-      '#',
-      'Date',
-      "Borrower's Name",
-      'Method',
-      'Purpose / Notes',
-      'Lent (BDT)',
-      'Collected',
-      'Remaining',
-      'Status',
-    ]],
-    body: tableData,
-    foot: [[
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 7, align: 'center' },
+      { header: 'Date', widthMm: 20 },
+      { header: "Borrower's Name", widthMm: 28, bold: true },
+      { header: 'Method', widthMm: 16 },
+      { header: 'Purpose / Notes', widthMm: 'auto' },
+      { header: 'Lent', widthMm: 21, align: 'right', bold: true },
+      { header: 'Collected', widthMm: 21, align: 'right' },
+      { header: 'Remaining', widthMm: 21, align: 'right', bold: true, color: '#d97706' },
+      { header: 'Status', widthMm: 22, align: 'center' },
+    ],
+    rows,
+    footerRow: [
       '',
       '',
       'Total',
@@ -687,62 +877,15 @@ export function exportMoneyLentReportToPDF(
       formatCurrency(options.totalCollected),
       formatCurrency(options.remainingReceivable),
       '',
-    ]],
-    theme: 'grid',
-    styles: {
-      fontSize: 7.5,
-      cellPadding: 2,
-      font: 'helvetica',
-      textColor: [30, 41, 59],
-      lineColor: [226, 232, 240],
-      lineWidth: 0.2,
-    },
-    headStyles: {
-      fillColor: [30, 58, 138], // blue-900
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8,
-    },
-    footStyles: {
-      fillColor: [241, 245, 249],
-      textColor: [30, 58, 138],
-      fontStyle: 'bold',
-      fontSize: 8,
-      halign: 'right',
-    },
-    columnStyles: {
-      0: { cellWidth: 7, halign: 'center' },
-      1: { cellWidth: 20 },
-      2: { cellWidth: 32, fontStyle: 'bold' },
-      3: { cellWidth: 16 },
-      4: { cellWidth: 'auto' },
-      5: { cellWidth: 24, halign: 'right', fontStyle: 'bold' },
-      6: { cellWidth: 22, halign: 'right' },
-      7: { cellWidth: 22, halign: 'right', fontStyle: 'bold', textColor: [217, 119, 6] },
-      8: { cellWidth: 22, halign: 'center' },
-    },
-    alternateRowStyles: {
-      fillColor: [248, 250, 252],
-    },
-    margin: { left: 14, right: 14, bottom: 25 },
+    ],
+    headerBg: '#1e3a8a',
+    footerTextColor: '#1e3a8a',
+    fontSizePt: 7.4,
   });
 
-  // 4. Section 2: Collection Installments History (if available)
-  const lastTable = (doc as any).lastAutoTable;
-  currentY = lastTable ? lastTable.finalY + 10 : currentY + 40;
-
   if (collections.length > 0) {
-    if (currentY > pageHeight - 55) {
-      doc.addPage();
-      currentY = 20;
-    }
-
-    doc.setFontSize(9);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(15, 23, 42);
-    doc.text('2. Installment Collection Receipts (আদায়কৃত কিস্তির বিবরণ)', 14, currentY);
-
-    const colTableData = collections.map((c, idx) => {
+    builder.drawSectionTitle('2. Installment Collection Receipts (আদায়কৃত কিস্তির বিবরণ)');
+    const colRows = collections.map((c, idx) => {
       const parentLending = records.find((l) => l.id === c.lending_id);
       return [
         (idx + 1).toString(),
@@ -754,73 +897,37 @@ export function exportMoneyLentReportToPDF(
       ];
     });
 
-    autoTable(doc, {
-      startY: currentY + 3,
-      head: [['#', 'Collection Date', 'Collected From', 'Method', 'Notes / Ref', 'Amount (BDT)']],
-      body: colTableData,
-      theme: 'grid',
-      styles: {
-        fontSize: 7.5,
-        cellPadding: 1.8,
-        font: 'helvetica',
-      },
-      headStyles: {
-        fillColor: [5, 150, 105], // emerald-600
-        textColor: [255, 255, 255],
-        fontStyle: 'bold',
-      },
-      columnStyles: {
-        0: { cellWidth: 8, halign: 'center' },
-        1: { cellWidth: 25 },
-        2: { cellWidth: 35, fontStyle: 'bold' },
-        3: { cellWidth: 25 },
-        4: { cellWidth: 'auto' },
-        5: { cellWidth: 28, halign: 'right', fontStyle: 'bold' },
-      },
-      margin: { left: 14, right: 14, bottom: 30 },
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Collection Date', widthMm: 24 },
+        { header: 'Collected From', widthMm: 34, bold: true },
+        { header: 'Method', widthMm: 22 },
+        { header: 'Notes / Ref', widthMm: 'auto' },
+        { header: 'Amount', widthMm: 26, align: 'right', bold: true, color: '#059669' },
+      ],
+      rows: colRows,
+      headerBg: '#059669',
     });
   }
 
-  // Signatures Block
-  const finalTable = (doc as any).lastAutoTable;
-  let signatureY = finalTable ? finalTable.finalY + 14 : currentY + 35;
-  if (signatureY > pageHeight - 35) {
-    doc.addPage();
-    signatureY = 25;
-  }
+  builder.drawSignatures({
+    leftTitle: 'Lender Signature',
+    leftSub: profile.name || 'Account Holder',
+    rightTitle: 'Borrower / Witness Acknowledgment',
+    rightSub: 'Signature & Date',
+  });
 
-  const sigLineY = signatureY + 16;
-  if (sigLineY <= pageHeight - 12) {
-    doc.setFontSize(8);
-    doc.setTextColor(100, 116, 139);
-
-    doc.line(20, sigLineY, 75, sigLineY);
-    doc.text('Lender Signature', 47.5, sigLineY + 5, { align: 'center' });
-    doc.text(profile.name || 'Account Holder', 47.5, sigLineY + 9, { align: 'center' });
-
-    doc.line(pageWidth - 75, sigLineY, pageWidth - 20, sigLineY);
-    doc.text('Borrower / Witness Acknowledgment', pageWidth - 47.5, sigLineY + 5, { align: 'center' });
-    doc.text('Signature & Date', pageWidth - 47.5, sigLineY + 9, { align: 'center' });
-  }
-
-  // Footer for each page
-  const totalPages = doc.internal.pages.length - 1;
-  for (let i = 1; i <= totalPages; i++) {
-    doc.setPage(i);
-    doc.setFontSize(7.5);
-    doc.setTextColor(148, 163, 184);
-    doc.text(
-      `Page ${i} of ${totalPages} · Official Money Lent Statement · My Finance Manager`,
-      pageWidth / 2,
-      pageHeight - 6,
-      { align: 'center' }
-    );
-  }
-
-  const dateStr = now.toISOString().slice(0, 10);
-  const fileName = `Money_Lent_Report_${dateStr}.pdf`;
-  doc.save(fileName);
+  const dateStr = new Date().toISOString().slice(0, 10);
+  builder.save(
+    `Money_Lent_Report_${dateStr}.pdf`,
+    'Official Money Lent Statement · My Finance Manager'
+  );
 }
+
+// ============================================================================
+// 4. MONEY BORROWED & REPAID REPORT PDF (ধার নেওয়া ও পরিশোধের হিসাব)
+// ============================================================================
 
 export interface MoneyBorrowedPDFOptions {
   periodTitle?: string;
@@ -829,116 +936,33 @@ export interface MoneyBorrowedPDFOptions {
   remainingDebt: number;
 }
 
-/**
- * Generates and downloads Money Borrowed & Repaid Report (ধার নেওয়া ও পরিশোধের হিসাব)
- * Clearly separates borrowed liabilities and repayments, showing net remaining debt.
- */
-export function exportBorrowedAndRepaidReportToPDF(
+export async function exportBorrowedAndRepaidReportToPDF(
   borrowings: Borrowing[],
   repayments: BorrowingRepayment[],
   options: MoneyBorrowedPDFOptions
 ) {
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
+  await ensureFontsLoaded();
+  const profile = getSavedUserProfile();
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
+
+  builder.drawHeaderBanner({
+    subtitle: 'MONEY BORROWED & REPAID STATEMENT (ধার নেওয়া ও পরিশোধের বিবরণী)',
+    subtitleColor: '#fed7aa',
+    accentColor: '#ea580c',
+    rightTitle: `Borrower: ${profile.name || 'Owner'}`,
+    rightMeta: `${profile.phone ? profile.phone + ' · ' : ''}Generated: ${generatedAt} (BST)`,
   });
 
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const now = new Date();
-  const profile = getSavedUserProfile();
+  builder.drawKPICards([
+    { label: 'TOTAL BORROWED (GROSS)', value: formatCurrency(options.totalBorrowed), color: '#ea580c' },
+    { label: 'TOTAL REPAID TO DATE', value: formatCurrency(options.totalRepaid), color: '#059669' },
+    { label: 'REMAINING DEBT (LIABILITY)', value: formatCurrency(options.remainingDebt), color: '#dc2626' },
+    { label: 'FILTERED PERIOD', value: options.periodTitle || 'All Records', color: '#1e293b' },
+  ]);
 
-  const generatedAt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Dhaka',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  }).format(now);
-
-  // 1. Header Banner (Deep Slate with Orange/Amber Accent for Borrowed Money)
-  doc.setFillColor(15, 23, 42); // slate-900
-  doc.rect(0, 0, pageWidth, 30, 'F');
-
-  doc.setFillColor(234, 88, 12); // orange-600
-  doc.rect(0, 28, pageWidth, 2, 'F');
-
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(15);
-  doc.setFont('helvetica', 'bold');
-  doc.text('MY FINANCE MANAGER', 14, 12);
-
-  doc.setFontSize(9);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(254, 215, 170); // orange-200
-  doc.text('MONEY BORROWED & REPAID STATEMENT (ধার নেওয়া ও পরিশোধের বিবরণী)', 14, 19);
-
-  doc.setFontSize(8.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(255, 255, 255);
-  doc.text(`Borrower: ${profile.name || 'Owner'}`, pageWidth - 14, 12, { align: 'right' });
-
-  doc.setFontSize(7.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(148, 163, 184);
-  const metaLine = `${profile.phone ? profile.phone + ' · ' : ''}Generated: ${generatedAt} (BST)`;
-  doc.text(metaLine, pageWidth - 14, 19, { align: 'right' });
-
-  // 2. Summary KPI Box
-  const summaryTop = 36;
-  doc.setFillColor(248, 250, 252);
-  doc.setDrawColor(226, 232, 240);
-  doc.roundedRect(14, summaryTop, pageWidth - 28, 24, 2, 2, 'FD');
-
-  const colWidth = (pageWidth - 28) / 4;
-
-  // KPI 1: Total Borrowed
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL BORROWED (GROSS)', 18, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(234, 88, 12); // orange-600
-  doc.text(formatCurrency(options.totalBorrowed), 18, summaryTop + 17);
-
-  // KPI 2: Total Repaid
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('TOTAL REPAID TO DATE', 18 + colWidth, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(5, 150, 105); // emerald-600
-  doc.text(formatCurrency(options.totalRepaid), 18 + colWidth, summaryTop + 17);
-
-  // KPI 3: Remaining Debt
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('REMAINING DEBT (LIABILITY)', 18 + colWidth * 2, summaryTop + 8);
-  doc.setFontSize(11);
-  doc.setTextColor(220, 38, 38); // red-600
-  doc.text(formatCurrency(options.remainingDebt), 18 + colWidth * 2, summaryTop + 17);
-
-  // KPI 4: Scope / Filter
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.setFont('helvetica', 'bold');
-  doc.text('FILTERED PERIOD', 18 + colWidth * 3, summaryTop + 8);
-  doc.setFontSize(9.5);
-  doc.setTextColor(30, 41, 59);
-  doc.text(options.periodTitle || 'All Records', 18 + colWidth * 3, summaryTop + 17);
-
-  // 3. Section 1: Itemized Borrowed Records Table
-  let currentY = summaryTop + 30;
-  doc.setFontSize(9.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(15, 23, 42);
-  doc.text('1. Itemized Borrowed Money Records (যে টাকা ধার নেওয়া হয়েছে)', 14, currentY);
-
-  const tableData = borrowings.map((b, idx) => {
+  builder.drawSectionTitle('1. Itemized Borrowed Money Records (যে টাকা ধার নেওয়া হয়েছে)');
+  const rows = borrowings.map((b, idx) => {
     const remaining = Math.max(0, b.amount - (b.repaid_amount || 0));
     return [
       (idx + 1).toString(),
@@ -952,26 +976,24 @@ export function exportBorrowedAndRepaidReportToPDF(
       b.status,
     ];
   });
-
-  if (tableData.length === 0) {
-    tableData.push(['-', '-', 'No borrowing records found', '-', '-', formatCurrency(0), formatCurrency(0), formatCurrency(0), '-']);
+  if (rows.length === 0) {
+    rows.push(['-', '-', 'No borrowing records found', '-', '-', formatCurrency(0), formatCurrency(0), formatCurrency(0), '-']);
   }
 
-  autoTable(doc, {
-    startY: currentY + 3,
-    head: [[
-      '#',
-      'Date',
-      "Lender's Name",
-      'Method',
-      'Purpose / Notes',
-      'Borrowed (BDT)',
-      'Repaid',
-      'Remaining Debt',
-      'Status',
-    ]],
-    body: tableData,
-    foot: [[
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 7, align: 'center' },
+      { header: 'Date', widthMm: 20 },
+      { header: "Lender's Name", widthMm: 28, bold: true },
+      { header: 'Method', widthMm: 16 },
+      { header: 'Purpose / Notes', widthMm: 'auto' },
+      { header: 'Borrowed', widthMm: 21, align: 'right', bold: true },
+      { header: 'Repaid', widthMm: 21, align: 'right' },
+      { header: 'Remaining', widthMm: 21, align: 'right', bold: true, color: '#dc2626' },
+      { header: 'Status', widthMm: 22, align: 'center' },
+    ],
+    rows,
+    footerRow: [
       '',
       '',
       'Total',
@@ -981,141 +1003,457 @@ export function exportBorrowedAndRepaidReportToPDF(
       formatCurrency(options.totalRepaid),
       formatCurrency(options.remainingDebt),
       '',
-    ]],
-    theme: 'grid',
-    styles: {
-      fontSize: 7.5,
-      cellPadding: 2,
-      font: 'helvetica',
-      textColor: [30, 41, 59],
-      lineColor: [226, 232, 240],
-      lineWidth: 0.2,
-    },
-    headStyles: {
-      fillColor: [154, 52, 18], // orange-800
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8,
-    },
-    footStyles: {
-      fillColor: [241, 245, 249],
-      textColor: [154, 52, 18],
-      fontStyle: 'bold',
-      fontSize: 8,
-      halign: 'right',
-    },
-    columnStyles: {
-      0: { cellWidth: 7, halign: 'center' },
-      1: { cellWidth: 20 },
-      2: { cellWidth: 32, fontStyle: 'bold' },
-      3: { cellWidth: 16 },
-      4: { cellWidth: 'auto' },
-      5: { cellWidth: 24, halign: 'right', fontStyle: 'bold' },
-      6: { cellWidth: 22, halign: 'right' },
-      7: { cellWidth: 22, halign: 'right', fontStyle: 'bold', textColor: [220, 38, 38] },
-      8: { cellWidth: 22, halign: 'center' },
-    },
-    alternateRowStyles: {
-      fillColor: [248, 250, 252],
-    },
-    margin: { left: 14, right: 14, bottom: 25 },
+    ],
+    headerBg: '#9a3412',
+    footerTextColor: '#9a3412',
+    fontSizePt: 7.4,
   });
 
-  // 4. Section 2: Repayment Installments History Table
-  const lastTable = (doc as any).lastAutoTable;
-  currentY = lastTable ? lastTable.finalY + 10 : currentY + 40;
-
   if (repayments.length > 0) {
-    if (currentY > pageHeight - 55) {
-      doc.addPage();
-      currentY = 20;
-    }
-
-    doc.setFontSize(9);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(15, 23, 42);
-    doc.text('2. Installment Repayment Vouchers (ঋণ পরিশোধের ভাউচারসমূহ)', 14, currentY);
-
-    const repTableData = repayments.map((r, idx) => {
+    builder.drawSectionTitle('2. Installment Repayment Vouchers (ঋণ পরিশোধের ভাউচারসমূহ)');
+    const repRows = repayments.map((r, idx) => {
       const parentBorrowing = borrowings.find((b) => b.id === r.borrowing_id);
       return [
         (idx + 1).toString(),
         formatDate(r.payment_date),
         parentBorrowing ? parentBorrowing.person_name : 'Debt Loan',
-        'Repaid (পরিশোধ)',
-        r.payment_method || 'bKash',
+        'পরিশোধ (Repaid)',
+        r.payment_method || 'Cash',
         r.notes || 'Installment repayment',
         formatCurrency(r.amount),
       ];
     });
 
-    autoTable(doc, {
-      startY: currentY + 3,
-      head: [['#', 'Repayment Date', 'Repaid To', 'Type', 'Method', 'Notes / Ref', 'Amount (BDT)']],
-      body: repTableData,
-      theme: 'grid',
-      styles: {
-        fontSize: 7.5,
-        cellPadding: 1.8,
-        font: 'helvetica',
-      },
-      headStyles: {
-        fillColor: [5, 150, 105], // emerald-600
-        textColor: [255, 255, 255],
-        fontStyle: 'bold',
-      },
-      columnStyles: {
-        0: { cellWidth: 8, halign: 'center' },
-        1: { cellWidth: 24 },
-        2: { cellWidth: 32, fontStyle: 'bold' },
-        3: { cellWidth: 24 },
-        4: { cellWidth: 20 },
-        5: { cellWidth: 'auto' },
-        6: { cellWidth: 26, halign: 'right', fontStyle: 'bold' },
-      },
-      margin: { left: 14, right: 14, bottom: 30 },
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Repayment Date', widthMm: 22 },
+        { header: 'Repaid To', widthMm: 30, bold: true },
+        { header: 'Type', widthMm: 24 },
+        { header: 'Method', widthMm: 18 },
+        { header: 'Notes / Ref', widthMm: 'auto' },
+        { header: 'Amount', widthMm: 25, align: 'right', bold: true, color: '#059669' },
+      ],
+      rows: repRows,
+      headerBg: '#059669',
     });
   }
 
-  // Signatures Block
-  const finalTable = (doc as any).lastAutoTable;
-  let signatureY = finalTable ? finalTable.finalY + 14 : currentY + 35;
-  if (signatureY > pageHeight - 35) {
-    doc.addPage();
-    signatureY = 25;
-  }
+  builder.drawSignatures({
+    leftTitle: 'Borrower Signature',
+    leftSub: profile.name || 'Account Holder',
+    rightTitle: 'Lender / Accounts Acknowledgment',
+    rightSub: 'Signature & Date',
+  });
 
-  const sigLineY = signatureY + 16;
-  if (sigLineY <= pageHeight - 12) {
-    doc.setFontSize(8);
-    doc.setTextColor(100, 116, 139);
-
-    doc.line(20, sigLineY, 75, sigLineY);
-    doc.text('Borrower Signature', 47.5, sigLineY + 5, { align: 'center' });
-    doc.text(profile.name || 'Account Holder', 47.5, sigLineY + 9, { align: 'center' });
-
-    doc.line(pageWidth - 75, sigLineY, pageWidth - 20, sigLineY);
-    doc.text('Lender / Accounts Acknowledgment', pageWidth - 47.5, sigLineY + 5, { align: 'center' });
-    doc.text('Signature & Date', pageWidth - 47.5, sigLineY + 9, { align: 'center' });
-  }
-
-  // Footer for each page
-  const totalPages = doc.internal.pages.length - 1;
-  for (let i = 1; i <= totalPages; i++) {
-    doc.setPage(i);
-    doc.setFontSize(7.5);
-    doc.setTextColor(148, 163, 184);
-    doc.text(
-      `Page ${i} of ${totalPages} · Official Money Borrowed Statement · My Finance Manager`,
-      pageWidth / 2,
-      pageHeight - 6,
-      { align: 'center' }
-    );
-  }
-
-  const dateStr = now.toISOString().slice(0, 10);
-  const fileName = `Money_Borrowed_And_Repaid_Report_${dateStr}.pdf`;
-  doc.save(fileName);
+  const dateStr = new Date().toISOString().slice(0, 10);
+  builder.save(
+    `Money_Borrowed_And_Repaid_Report_${dateStr}.pdf`,
+    'Official Money Borrowed Statement · My Finance Manager'
+  );
 }
 
+// ============================================================================
+// 5. PERSONAL EXPENSES REPORT PDF (ব্যক্তিগত খরচের হিসাব)
+// ============================================================================
 
+export interface PersonalExpensesPDFOptions {
+  periodTitle?: string;
+  topCategory?: string;
+}
+
+export async function exportPersonalExpensesToPDF(
+  expenses: Transaction[],
+  options: PersonalExpensesPDFOptions = {}
+) {
+  await ensureFontsLoaded();
+  const profile = getSavedUserProfile();
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
+
+  const totalAmount = expenses.reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
+  const catTotals: Record<string, number> = {};
+  expenses.forEach((tx) => {
+    catTotals[tx.category] = (catTotals[tx.category] || 0) + Number(tx.amount || 0);
+  });
+  const computedTopCat = Object.entries(catTotals).sort((a, b) => b[1] - a[1])[0]?.[0] || '-';
+
+  builder.drawHeaderBanner({
+    subtitle: 'PERSONAL EXPENSES REPORT (ব্যক্তিগত খরচের বিবরণী)',
+    subtitleColor: '#fecdd3',
+    accentColor: '#e11d48',
+    rightTitle: profile.name ? `Account: ${profile.name}` : undefined,
+    rightMeta: `Generated: ${generatedAt} (BST)`,
+  });
+
+  builder.drawKPICards([
+    { label: 'TOTAL PERSONAL EXPENSE', value: formatCurrency(totalAmount), color: '#e11d48' },
+    { label: 'TOTAL ENTRIES', value: `${expenses.length} items`, color: '#1e293b' },
+    { label: 'TOP CATEGORY', value: options.topCategory || computedTopCat, color: '#0f172a' },
+    { label: 'REPORT PERIOD', value: options.periodTitle || 'All Time', color: '#334155' },
+  ]);
+
+  const rows = expenses.map((tx, idx) => [
+    (idx + 1).toString(),
+    formatDate(tx.date),
+    tx.description || '-',
+    tx.category || 'Personal',
+    tx.payment_method || tx.account_name || 'Cash',
+    tx.notes || '-',
+    formatCurrency(tx.amount),
+  ]);
+
+  if (rows.length === 0) {
+    rows.push(['-', '-', 'No personal expenses found', '-', '-', '-', formatCurrency(0)]);
+  }
+
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 8, align: 'center' },
+      { header: 'Date', widthMm: 22 },
+      { header: 'Description', widthMm: 'auto' },
+      { header: 'Category', widthMm: 28 },
+      { header: 'Paid Via', widthMm: 22 },
+      { header: 'Notes', widthMm: 32 },
+      { header: 'Amount', widthMm: 26, align: 'right', bold: true, color: '#e11d48' },
+    ],
+    rows,
+    footerRow: ['', '', 'Total Personal Expense', '', '', '', formatCurrency(totalAmount)],
+    headerBg: '#be123c',
+    footerTextColor: '#be123c',
+  });
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  builder.save(
+    `Personal_Expenses_Report_${dateStr}.pdf`,
+    'Personal Expenses Statement · My Finance Manager'
+  );
+}
+
+// ============================================================================
+// 6. INCOME & REVENUE REPORT PDF (আয় ও রাজস্ব বিবরণী)
+// ============================================================================
+
+export interface IncomePDFOptions {
+  periodTitle?: string;
+}
+
+export async function exportIncomeToPDF(
+  incomes: Transaction[],
+  options: IncomePDFOptions = {}
+) {
+  await ensureFontsLoaded();
+  const profile = getSavedUserProfile();
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
+
+  const totalIncome = incomes.reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
+  const catTotals: Record<string, number> = {};
+  incomes.forEach((tx) => {
+    catTotals[tx.category] = (catTotals[tx.category] || 0) + Number(tx.amount || 0);
+  });
+  const topSource = Object.entries(catTotals).sort((a, b) => b[1] - a[1])[0]?.[0] || '-';
+
+  builder.drawHeaderBanner({
+    subtitle: 'INCOME & REVENUE REPORT (আয় ও রাজস্ব বিবরণী)',
+    subtitleColor: '#a7f3d0',
+    accentColor: '#059669',
+    rightTitle: profile.name ? `Account: ${profile.name}` : undefined,
+    rightMeta: `Generated: ${generatedAt} (BST)`,
+  });
+
+  builder.drawKPICards([
+    { label: 'TOTAL INCOME', value: formatCurrency(totalIncome), color: '#059669' },
+    { label: 'INCOME ENTRIES', value: `${incomes.length} records`, color: '#1e293b' },
+    { label: 'PRIMARY SOURCE', value: topSource, color: '#0f172a' },
+    { label: 'REPORT PERIOD', value: options.periodTitle || 'All Time', color: '#334155' },
+  ]);
+
+  const rows = incomes.map((tx, idx) => [
+    (idx + 1).toString(),
+    formatDate(tx.date),
+    tx.description || '-',
+    tx.category || 'Income',
+    tx.account_name || tx.payment_method || 'Cash',
+    tx.notes || '-',
+    formatCurrency(tx.amount),
+  ]);
+
+  if (rows.length === 0) {
+    rows.push(['-', '-', 'No income records found', '-', '-', '-', formatCurrency(0)]);
+  }
+
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 8, align: 'center' },
+      { header: 'Date', widthMm: 22 },
+      { header: 'Source / Description', widthMm: 'auto' },
+      { header: 'Category', widthMm: 28 },
+      { header: 'Account / Method', widthMm: 24 },
+      { header: 'Notes', widthMm: 30 },
+      { header: 'Amount', widthMm: 26, align: 'right', bold: true, color: '#059669' },
+    ],
+    rows,
+    footerRow: ['', '', 'Total Income', '', '', '', formatCurrency(totalIncome)],
+    headerBg: '#047857',
+    footerTextColor: '#047857',
+  });
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  builder.save(
+    `Income_Report_${dateStr}.pdf`,
+    'Income & Revenue Statement · My Finance Manager'
+  );
+}
+
+// ============================================================================
+// 7. UNIVERSAL TRANSACTIONS LEDGER PDF (সার্বজনীন লেনদেন লেজার)
+// ============================================================================
+
+export async function exportTransactionsToPDF(
+  transactions: Transaction[],
+  periodTitle = 'All Transactions'
+) {
+  await ensureFontsLoaded();
+  const profile = getSavedUserProfile();
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
+
+  let totalIncome = 0;
+  let totalPersonal = 0;
+  let totalOffice = 0;
+  transactions.forEach((tx) => {
+    if (tx.type === 'income') totalIncome += Number(tx.amount || 0);
+    else if (tx.type === 'personal_expense') totalPersonal += Number(tx.amount || 0);
+    else if (tx.type === 'office_expense') totalOffice += Number(tx.amount || 0);
+  });
+
+  const netCashflow = totalIncome - (totalPersonal + totalOffice);
+
+  builder.drawHeaderBanner({
+    subtitle: 'UNIVERSAL TRANSACTION LEDGER (সার্বজনীন লেনদেন বিবরণী)',
+    subtitleColor: '#cbd5e1',
+    accentColor: '#10b981',
+    rightTitle: profile.name ? `Account: ${profile.name}` : undefined,
+    rightMeta: `Generated: ${generatedAt} (BST)`,
+  });
+
+  builder.drawKPICards([
+    { label: 'TOTAL INCOME', value: formatCurrency(totalIncome), color: '#059669' },
+    { label: 'PERSONAL + OFFICE', value: formatCurrency(totalPersonal + totalOffice), color: '#e11d48' },
+    {
+      label: 'NET CASHFLOW',
+      value: formatCurrency(netCashflow),
+      color: netCashflow >= 0 ? '#059669' : '#dc2626',
+    },
+    { label: 'SCOPE / ENTRIES', value: `${transactions.length} (${periodTitle})`, color: '#1e293b' },
+  ]);
+
+  const rows = transactions.map((tx, idx) => {
+    const typeLabel =
+      tx.type === 'income'
+        ? 'Income (আয়)'
+        : tx.type === 'office_expense'
+        ? 'Office (অফিস)'
+        : 'Personal (ব্যক্তিগত)';
+    const sign = tx.type === 'income' ? '+' : '-';
+    return [
+      (idx + 1).toString(),
+      formatDate(tx.date),
+      typeLabel,
+      tx.category || '-',
+      tx.description || '-',
+      tx.payment_method || tx.account_name || '-',
+      `${sign} ${formatCurrency(tx.amount)}`,
+    ];
+  });
+
+  if (rows.length === 0) {
+    rows.push(['-', '-', '-', '-', 'No transactions found', '-', formatCurrency(0)]);
+  }
+
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 8, align: 'center' },
+      { header: 'Date', widthMm: 21 },
+      { header: 'Type', widthMm: 28 },
+      { header: 'Category', widthMm: 26 },
+      { header: 'Description', widthMm: 'auto' },
+      { header: 'Paid Via', widthMm: 22 },
+      { header: 'Amount', widthMm: 26, align: 'right', bold: true },
+    ],
+    rows,
+    headerBg: '#0f172a',
+    fontSizePt: 7.4,
+  });
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  builder.save(
+    `Transactions_Ledger_${dateStr}.pdf`,
+    'Universal Transaction Ledger · My Finance Manager'
+  );
+}
+
+// ============================================================================
+// 8. UNIVERSAL COMPLETE FINANCIAL ARCHIVE PDF (সম্পূর্ণ আর্থিক রিপোর্ট)
+// ============================================================================
+
+export async function exportUniversalFinancialArchiveToPDF(data: {
+  accounts: Account[];
+  transactions: Transaction[];
+  borrowings: Borrowing[];
+  lendings: Lending[];
+  salaryAdvances?: SalaryAdvance[];
+}) {
+  await ensureFontsLoaded();
+  const profile = getSavedUserProfile();
+  const generatedAt = getDhakaTimestamp();
+  const builder = new CanvasPDFBuilder();
+
+  const totalBalance = data.accounts.reduce((s, a) => s + Number(a.balance || 0), 0);
+  const totalIncome = data.transactions
+    .filter((t) => t.type === 'income')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const totalExpenses = data.transactions
+    .filter((t) => t.type !== 'income')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const netDebt = data.borrowings.reduce(
+    (s, b) => s + Math.max(0, Number(b.amount) - Number(b.repaid_amount || 0)),
+    0
+  );
+
+  builder.drawHeaderBanner({
+    subtitle: 'COMPLETE FINANCIAL ARCHIVE & AUDIT STATEMENT (পূর্ণাঙ্গ আর্থিক প্রতিবেদন)',
+    subtitleColor: '#a7f3d0',
+    accentColor: '#059669',
+    rightTitle: `Account Holder: ${profile.name || 'Owner'}`,
+    rightMeta: `${profile.phone ? profile.phone + ' · ' : ''}Generated: ${generatedAt} (BST)`,
+  });
+
+  builder.drawKPICards([
+    { label: 'TOTAL BALANCE', value: formatCurrency(totalBalance), color: '#059669' },
+    { label: 'TOTAL INCOME', value: formatCurrency(totalIncome), color: '#2563eb' },
+    { label: 'TOTAL EXPENSES', value: formatCurrency(totalExpenses), color: '#e11d48' },
+    { label: 'REMAINING DEBT', value: formatCurrency(netDebt), color: '#d97706' },
+  ]);
+
+  // Section 1: Accounts
+  if (data.accounts.length > 0) {
+    builder.drawSectionTitle('1. Wallets & Accounts Summary (অ্যাকাউন্ট ও ওয়ালেটসমূহ)');
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Account Name', widthMm: 'auto', bold: true },
+        { header: 'Type', widthMm: 36 },
+        { header: 'Account Number', widthMm: 38 },
+        { header: 'Current Balance', widthMm: 34, align: 'right', bold: true, color: '#059669' },
+      ],
+      rows: data.accounts.map((acc, idx) => [
+        (idx + 1).toString(),
+        acc.name,
+        acc.type,
+        acc.account_number || '-',
+        formatCurrency(acc.balance),
+      ]),
+      footerRow: ['', 'Total Balance', '', '', formatCurrency(totalBalance)],
+      headerBg: '#1e293b',
+    });
+  }
+
+  // Section 2: Transactions
+  builder.drawSectionTitle(
+    `2. Transactions Ledger (${data.transactions.length}টি লেনদেন)`
+  );
+  const txRows = data.transactions.map((tx, idx) => {
+    const typeLabel =
+      tx.type === 'income'
+        ? 'Income (আয়)'
+        : tx.type === 'office_expense'
+        ? 'Office (অফিস)'
+        : 'Personal (ব্যক্তিগত)';
+    return [
+      (idx + 1).toString(),
+      formatDate(tx.date),
+      typeLabel,
+      tx.category || '-',
+      tx.description || '-',
+      tx.payment_method || '-',
+      formatCurrency(tx.amount),
+    ];
+  });
+  if (txRows.length === 0) {
+    txRows.push(['-', '-', '-', '-', 'No transactions recorded', '-', formatCurrency(0)]);
+  }
+  builder.drawTable({
+    columns: [
+      { header: '#', widthMm: 8, align: 'center' },
+      { header: 'Date', widthMm: 21 },
+      { header: 'Type', widthMm: 26 },
+      { header: 'Category', widthMm: 25 },
+      { header: 'Description', widthMm: 'auto' },
+      { header: 'Method', widthMm: 20 },
+      { header: 'Amount', widthMm: 25, align: 'right', bold: true },
+    ],
+    rows: txRows,
+    headerBg: '#0f172a',
+    fontSizePt: 7.3,
+  });
+
+  // Section 3: Borrowings
+  if (data.borrowings.length > 0) {
+    builder.drawSectionTitle('3. Borrowed Debt Records (ধার নেওয়া ও ঋণের হিসাব)');
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Date', widthMm: 22 },
+        { header: 'Lender', widthMm: 34, bold: true },
+        { header: 'Purpose', widthMm: 'auto' },
+        { header: 'Borrowed', widthMm: 24, align: 'right' },
+        { header: 'Repaid', widthMm: 24, align: 'right' },
+        { header: 'Remaining', widthMm: 24, align: 'right', bold: true, color: '#dc2626' },
+      ],
+      rows: data.borrowings.map((b, idx) => [
+        (idx + 1).toString(),
+        formatDate(b.borrowed_date),
+        b.person_name,
+        b.purpose || '-',
+        formatCurrency(b.amount),
+        formatCurrency(b.repaid_amount || 0),
+        formatCurrency(Math.max(0, b.amount - (b.repaid_amount || 0))),
+      ]),
+      headerBg: '#9a3412',
+    });
+  }
+
+  // Section 4: Lendings
+  if (data.lendings.length > 0) {
+    builder.drawSectionTitle('4. Money Lent Receivables (অন্যকে ধার দেওয়া হিসাব)');
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Date', widthMm: 22 },
+        { header: 'Borrower', widthMm: 34, bold: true },
+        { header: 'Purpose', widthMm: 'auto' },
+        { header: 'Lent', widthMm: 24, align: 'right' },
+        { header: 'Collected', widthMm: 24, align: 'right' },
+        { header: 'Pending', widthMm: 24, align: 'right', bold: true, color: '#2563eb' },
+      ],
+      rows: data.lendings.map((l, idx) => [
+        (idx + 1).toString(),
+        formatDate(l.lending_date),
+        l.person_name,
+        l.purpose || '-',
+        formatCurrency(l.amount),
+        formatCurrency(l.collected_amount || 0),
+        formatCurrency(Math.max(0, l.amount - (l.collected_amount || 0))),
+      ]),
+      headerBg: '#1e3a8a',
+    });
+  }
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  builder.save(
+    `My_Finance_Complete_Report_${dateStr}.pdf`,
+    'Complete Financial Statement Archive · My Finance Manager'
+  );
+}

@@ -374,7 +374,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
                       {t('dataBackup')}
                     </span>
                     <span className="text-[10px] text-slate-500">
-                      {isBn ? 'ইউনিভার্সাল JSON ব্যাকআপ ও CSV আর্কাইভ' : 'Download universal JSON backup and CSV archives'}
+                      {isBn ? 'ইউনিভার্সাল JSON ব্যাকআপ ও PDF আর্কাইভ' : 'Download universal JSON backup and PDF archives'}
                     </span>
                   </div>
                 </div>

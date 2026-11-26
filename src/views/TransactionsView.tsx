@@ -20,6 +20,7 @@ import { useFinance } from '../context/FinanceContext';
 import { useLanguage } from '../context/LanguageContext';
 import { Transaction, TransactionType, PaymentMethod } from '../types/finance';
 import { formatBDT, formatDate } from '../utils/formatters';
+import { exportTransactionsToPDF } from '../utils/pdfExport';
 
 interface TransactionsViewProps {
   onOpenAddTransaction: () => void;
@@ -30,7 +31,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   onOpenAddTransaction,
   onEditTransaction,
 }) => {
-  const { transactions, categories, accounts, deleteTransaction, exportToCSV } = useFinance();
+  const { transactions, categories, accounts, deleteTransaction } = useFinance();
   const { t, isBn } = useLanguage();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -95,11 +96,16 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
 
         <div className="flex items-center gap-2 self-stretch sm:self-auto">
           <button
-            onClick={() => exportToCSV('transactions')}
+            onClick={() =>
+              exportTransactionsToPDF(
+                filteredList,
+                typeFilter === 'all' ? (isBn ? 'সকল লেনদেন' : 'All Records') : typeFilter
+              )
+            }
             className="flex items-center justify-center gap-1.5 flex-1 sm:flex-none px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 shadow-xs transition"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>{t('exportCSV')}</span>
+            <Download className="w-3.5 h-3.5 text-emerald-500" />
+            <span>{t('exportPDF')}</span>
           </button>
           <button
             onClick={onOpenAddTransaction}

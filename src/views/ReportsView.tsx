@@ -28,12 +28,20 @@ import {
 import { useFinance } from '../context/FinanceContext';
 import { useLanguage } from '../context/LanguageContext';
 import { formatBDT, formatDate, getTodayString } from '../utils/formatters';
+import {
+  exportPersonalExpensesToPDF,
+  exportOfficeExpensesToPDF,
+  exportIncomeToPDF,
+  exportTransactionsToPDF,
+  exportBorrowedAndRepaidReportToPDF,
+  exportMoneyLentReportToPDF,
+} from '../utils/pdfExport';
 
 type ReportCadence = 'daily' | 'weekly' | 'monthly' | 'yearly';
 type ReportSection = 'all' | 'personal' | 'office' | 'income' | 'borrowing' | 'lending';
 
 export const ReportsView: React.FC = () => {
-  const { transactions, borrowings, lendings, exportToCSV } = useFinance();
+  const { transactions, borrowings, borrowingRepayments, lendings, lendingCollections } = useFinance();
   const { language } = useLanguage();
   const isBn = language === 'bn';
 
@@ -166,11 +174,53 @@ export const ReportsView: React.FC = () => {
 
         <div className="flex items-center gap-2 self-stretch sm:self-auto">
           <button
-            onClick={() => exportToCSV(activeSection === 'personal' ? 'personal' : activeSection === 'office' ? 'office' : 'all')}
+            onClick={() => {
+              const periodLabel =
+                customStartDate || customEndDate
+                  ? `${customStartDate || 'Start'} to ${customEndDate || 'Present'}`
+                  : isBn
+                  ? 'সকল সময়'
+                  : 'All Time';
+
+              if (activeSection === 'personal') {
+                exportPersonalExpensesToPDF(filteredTransactions, { periodTitle: periodLabel });
+              } else if (activeSection === 'office') {
+                const totalExpense = filteredTransactions.reduce((s, t) => s + Number(t.amount || 0), 0);
+                const totalReimbursed = filteredTransactions.reduce((s, t) => s + Number(t.reimbursed_amount || 0), 0);
+                exportOfficeExpensesToPDF(filteredTransactions, {
+                  periodTitle: periodLabel,
+                  totalExpense,
+                  totalReimbursed,
+                  pendingReimbursement: Math.max(0, totalExpense - totalReimbursed),
+                });
+              } else if (activeSection === 'income') {
+                exportIncomeToPDF(filteredTransactions, { periodTitle: periodLabel });
+              } else if (activeSection === 'borrowing') {
+                const totalBorrowed = borrowings.reduce((s, b) => s + Number(b.amount || 0), 0);
+                const totalRepaid = borrowings.reduce((s, b) => s + Number(b.repaid_amount || 0), 0);
+                exportBorrowedAndRepaidReportToPDF(borrowings, borrowingRepayments, {
+                  periodTitle: periodLabel,
+                  totalBorrowed,
+                  totalRepaid,
+                  remainingDebt: Math.max(0, totalBorrowed - totalRepaid),
+                });
+              } else if (activeSection === 'lending') {
+                const totalLent = lendings.reduce((s, l) => s + Number(l.amount || 0), 0);
+                const totalCollected = lendings.reduce((s, l) => s + Number(l.collected_amount || 0), 0);
+                exportMoneyLentReportToPDF(lendings, lendingCollections, {
+                  periodTitle: periodLabel,
+                  totalLent,
+                  totalCollected,
+                  remainingReceivable: Math.max(0, totalLent - totalCollected),
+                });
+              } else {
+                exportTransactionsToPDF(filteredTransactions, periodLabel);
+              }
+            }}
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:bg-slate-800 text-xs font-bold shadow-xs transition"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>{isBn ? 'রিপোর্ট CSV ডাউনলোড' : 'Export Report CSV'}</span>
+            <span>{isBn ? 'রিপোর্ট PDF ডাউনলোড' : 'Export Report PDF'}</span>
           </button>
         </div>
       </div>

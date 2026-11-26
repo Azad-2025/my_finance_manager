@@ -195,7 +195,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const {
     exportCompleteJSON,
     importJSON,
-    exportToCSV,
+    exportToPDF,
     syncToSupabase,
     syncing,
     clearAllData,
@@ -557,15 +557,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
-      {/* 3. Data Backup and Restore (JSON & CSV) */}
+      {/* 3. Data Backup and Restore (JSON & PDF) */}
       <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
         <h3 className="text-sm font-bold text-slate-900 dark:text-white">
           {isBn ? 'সম্পূর্ণ ডাটা ব্যাকআপ ও রিস্টোর' : 'Complete Data Backup & Restore'}
         </h3>
         <p className="text-xs text-slate-500">
           {isBn
-            ? 'অ্যাকাউন্ট, লেনদেন, ঋণ এবং ক্যাটাগরিসহ পূর্ণাঙ্গ JSON আর্কাইভ এক্সপোর্ট করুন।'
-            : 'Export full JSON archives including accounts, transactions, borrowings, lendings, and categories.'}
+            ? 'অ্যাকাউন্ট, লেনদেন, ঋণ এবং ক্যাটাগরিসহ পূর্ণাঙ্গ JSON ব্যাকআপ এবং PDF রিপোর্ট আর্কাইভ ডাউনলোড করুন।'
+            : 'Export full JSON backups and complete PDF statement archives including accounts, transactions, borrowings, lendings, and categories.'}
         </p>
 
         <div className="flex flex-wrap items-center gap-3 pt-2">
@@ -584,11 +584,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </label>
 
           <button
-            onClick={() => exportToCSV('all')}
+            onClick={() => exportToPDF('all')}
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition"
           >
             <Download className="w-4 h-4 text-amber-500" />
-            <span>{isBn ? 'সার্বজনীন CSV ডাউনলোড' : 'Export Universal CSV'}</span>
+            <span>{isBn ? 'সার্বজনীন PDF ডাউনলোড' : 'Export Universal PDF'}</span>
           </button>
         </div>
       </div>

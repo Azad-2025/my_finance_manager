@@ -38,6 +38,15 @@ import {
 } from '../lib/indexedDb';
 import { useAuth } from './AuthContext';
 import { getTodayString } from '../utils/formatters';
+import {
+  exportOfficeExpensesToPDF,
+  exportPersonalExpensesToPDF,
+  exportIncomeToPDF,
+  exportTransactionsToPDF,
+  exportBorrowedAndRepaidReportToPDF,
+  exportMoneyLentReportToPDF,
+  exportUniversalFinancialArchiveToPDF,
+} from '../utils/pdfExport';
 
 export type SyncState = 'online' | 'offline' | 'syncing' | 'pending' | 'failed';
 
@@ -262,7 +271,7 @@ interface FinanceContextType {
   deleteSalaryAdjustment: (id: string) => Promise<void>;
 
   // Import / Export & Sync
-  exportToCSV: (type?: 'all' | 'transactions' | 'personal' | 'office' | 'income' | 'borrowings' | 'lendings') => void;
+  exportToPDF: (type?: 'all' | 'transactions' | 'personal' | 'office' | 'income' | 'borrowings' | 'lendings') => void;
   exportCompleteJSON: () => string;
   importJSON: (jsonStr: string) => { success: boolean; message: string };
   syncToSupabase: () => Promise<{ success: boolean; error?: string }>;
@@ -1664,84 +1673,73 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   // =========================================================================
-  // EXPORT & IMPORT UTILITIES
+  // EXPORT & IMPORT UTILITIES (PDF ONLY - NO CSV)
   // =========================================================================
-  const exportToCSV = (type: 'all' | 'transactions' | 'personal' | 'office' | 'income' | 'borrowings' | 'lendings' = 'all') => {
-    let rows: string[][] = [];
-    let filename = `my_finance_export_${getTodayString()}.csv`;
-
-    if (type === 'all' || type === 'transactions' || type === 'personal' || type === 'office' || type === 'income') {
-      rows.push(['ID', 'Date', 'Type', 'Category', 'Description', 'Amount (BDT)', 'Payment Method', 'Account', 'Project', 'Reimbursement Status', 'Reimbursed Amount', 'Notes']);
-      
-      const filtered = transactions.filter((t) => {
-        if (type === 'personal') return t.type === 'personal_expense';
-        if (type === 'office') return t.type === 'office_expense';
-        if (type === 'income') return t.type === 'income';
-        return true;
-      });
-
-      filtered.forEach((t) => {
-        rows.push([
-          t.id,
-          t.date,
-          t.type,
-          `"${(t.category || '').replace(/"/g, '""')}"`,
-          `"${(t.description || '').replace(/"/g, '""')}"`,
-          String(t.amount),
-          `"${t.payment_method}"`,
-          `"${t.account_name || ''}"`,
-          `"${t.project_name || ''}"`,
-          `"${t.reimbursement_status || ''}"`,
-          String(t.reimbursed_amount || 0),
-          `"${(t.notes || '').replace(/"/g, '""')}"`,
-        ]);
-      });
-    } else if (type === 'borrowings') {
-      filename = `borrowings_${getTodayString()}.csv`;
-      rows.push(['ID', 'Person Name', 'Phone', 'Borrowed Date', 'Amount (BDT)', 'Repaid Amount', 'Remaining Debt', 'Status', 'Due Date', 'Purpose', 'Notes']);
-      borrowings.forEach((b) => {
-        rows.push([
-          b.id,
-          `"${b.person_name}"`,
-          b.phone_number || '',
-          b.borrowed_date,
-          String(b.amount),
-          String(b.repaid_amount),
-          String(b.amount - b.repaid_amount),
-          b.status,
-          b.due_date || '',
-          `"${(b.purpose || '').replace(/"/g, '""')}"`,
-          `"${(b.notes || '').replace(/"/g, '""')}"`,
-        ]);
-      });
-    } else if (type === 'lendings') {
-      filename = `lendings_${getTodayString()}.csv`;
-      rows.push(['ID', 'Person Name', 'Phone', 'Lending Date', 'Amount Lent (BDT)', 'Collected Amount', 'Remaining Receivable', 'Status', 'Expected Return Date', 'Purpose', 'Notes']);
-      lendings.forEach((l) => {
-        rows.push([
-          l.id,
-          `"${l.person_name}"`,
-          l.phone_number || '',
-          l.lending_date,
-          String(l.amount),
-          String(l.collected_amount),
-          String(l.amount - l.collected_amount),
-          l.status,
-          l.expected_return_date || '',
-          `"${(l.purpose || '').replace(/"/g, '""')}"`,
-          `"${(l.notes || '').replace(/"/g, '""')}"`,
-        ]);
-      });
+  const exportToPDF = (
+    type: 'all' | 'transactions' | 'personal' | 'office' | 'income' | 'borrowings' | 'lendings' = 'all'
+  ) => {
+    if (type === 'personal') {
+      const personal = transactions.filter((t) => t.type === 'personal_expense');
+      exportPersonalExpensesToPDF(personal, { periodTitle: 'All Time' });
+      return;
     }
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + rows.map((e) => e.join(',')).join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    if (type === 'office') {
+      const office = transactions.filter((t) => t.type === 'office_expense');
+      const totalExpense = office.reduce((s, t) => s + Number(t.amount || 0), 0);
+      const totalReimbursed = office.reduce((s, t) => s + Number(t.reimbursed_amount || 0), 0);
+      exportOfficeExpensesToPDF(office, {
+        periodTitle: 'All Time',
+        totalExpense,
+        totalReimbursed,
+        pendingReimbursement: Math.max(0, totalExpense - totalReimbursed),
+      });
+      return;
+    }
+
+    if (type === 'income') {
+      const incomes = transactions.filter((t) => t.type === 'income');
+      exportIncomeToPDF(incomes, { periodTitle: 'All Time' });
+      return;
+    }
+
+    if (type === 'transactions') {
+      exportTransactionsToPDF(transactions, 'All Records');
+      return;
+    }
+
+    if (type === 'borrowings') {
+      const totalBorrowed = borrowings.reduce((s, b) => s + Number(b.amount || 0), 0);
+      const totalRepaid = borrowings.reduce((s, b) => s + Number(b.repaid_amount || 0), 0);
+      exportBorrowedAndRepaidReportToPDF(borrowings, borrowingRepayments, {
+        periodTitle: 'All Records',
+        totalBorrowed,
+        totalRepaid,
+        remainingDebt: Math.max(0, totalBorrowed - totalRepaid),
+      });
+      return;
+    }
+
+    if (type === 'lendings') {
+      const totalLent = lendings.reduce((s, l) => s + Number(l.amount || 0), 0);
+      const totalCollected = lendings.reduce((s, l) => s + Number(l.collected_amount || 0), 0);
+      exportMoneyLentReportToPDF(lendings, lendingCollections, {
+        periodTitle: 'All Records',
+        totalLent,
+        totalCollected,
+        remainingReceivable: Math.max(0, totalLent - totalCollected),
+      });
+      return;
+    }
+
+    // 'all': Complete financial archive PDF
+    exportUniversalFinancialArchiveToPDF({
+      accounts,
+      transactions,
+      borrowings,
+      lendings,
+      salaryAdvances,
+    });
   };
 
   const exportCompleteJSON = (): string => {
@@ -1974,7 +1972,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         addCategory,
         updateCategory,
         deleteCategory,
-        exportToCSV,
+        exportToPDF,
         exportCompleteJSON,
         importJSON,
         syncToSupabase,

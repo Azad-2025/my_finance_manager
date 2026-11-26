@@ -13,6 +13,7 @@ import { useFinance } from '../context/FinanceContext';
 import { useLanguage } from '../context/LanguageContext';
 import { Transaction } from '../types/finance';
 import { formatBDT, formatDate } from '../utils/formatters';
+import { exportPersonalExpensesToPDF } from '../utils/pdfExport';
 
 interface PersonalExpensesViewProps {
   onOpenAddExpense: () => void;
@@ -25,7 +26,7 @@ export const PersonalExpensesView: React.FC<PersonalExpensesViewProps> = ({
   onEditTransaction,
   onOpenCategoryModal,
 }) => {
-  const { transactions, categories, deleteTransaction, exportToCSV } = useFinance();
+  const { transactions, categories, deleteTransaction } = useFinance();
   const { t, isBn } = useLanguage();
 
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -95,11 +96,16 @@ export const PersonalExpensesView: React.FC<PersonalExpensesViewProps> = ({
             <span>{t('nav_categories')}</span>
           </button>
           <button
-            onClick={() => exportToCSV('personal')}
+            onClick={() =>
+              exportPersonalExpensesToPDF(filteredList, {
+                periodTitle: selectedMonth === 'all' ? (isBn ? 'সকল সময়' : 'All Time') : selectedMonth,
+                topCategory: categorySummary[0]?.[0],
+              })
+            }
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 transition"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>{t('exportCSV')}</span>
+            <Download className="w-3.5 h-3.5 text-rose-500" />
+            <span>{t('exportPDF')}</span>
           </button>
           <button
             onClick={onOpenAddExpense}

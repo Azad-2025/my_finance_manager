@@ -14,6 +14,7 @@ import { useFinance } from '../context/FinanceContext';
 import { useLanguage } from '../context/LanguageContext';
 import { Transaction } from '../types/finance';
 import { formatBDT, formatDate } from '../utils/formatters';
+import { exportIncomeToPDF } from '../utils/pdfExport';
 
 interface IncomeViewProps {
   onOpenAddIncome: () => void;
@@ -24,7 +25,7 @@ export const IncomeView: React.FC<IncomeViewProps> = ({
   onOpenAddIncome,
   onEditTransaction,
 }) => {
-  const { transactions, categories, deleteTransaction, exportToCSV } = useFinance();
+  const { transactions, categories, deleteTransaction } = useFinance();
   const { t, isBn } = useLanguage();
 
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -84,11 +85,15 @@ export const IncomeView: React.FC<IncomeViewProps> = ({
 
         <div className="flex items-center gap-2 self-stretch sm:self-auto">
           <button
-            onClick={() => exportToCSV('income')}
+            onClick={() =>
+              exportIncomeToPDF(filteredList, {
+                periodTitle: selectedMonth === 'all' ? (isBn ? 'সকল সময়' : 'All Time') : selectedMonth,
+              })
+            }
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 transition"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>{t('exportCSV')}</span>
+            <Download className="w-3.5 h-3.5 text-emerald-500" />
+            <span>{t('exportPDF')}</span>
           </button>
           <button
             onClick={onOpenAddIncome}
