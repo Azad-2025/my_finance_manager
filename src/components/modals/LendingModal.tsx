@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { X, Calendar, User, Phone, Banknote, FileText } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { X, User, Phone, Banknote, ChevronDown, Check } from 'lucide-react';
 import { useFinance } from '../../context/FinanceContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { getTodayString } from '../../utils/formatters';
@@ -16,8 +16,8 @@ export const LendingModal: React.FC<LendingModalProps> = ({
   onClose,
   editingLending = null,
 }) => {
-  const { addLending, updateLending } = useFinance();
-  const { t, isBn } = useLanguage();
+  const { addLending, updateLending, lendings } = useFinance();
+  const { isBn } = useLanguage();
 
   const [personName, setPersonName] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
@@ -29,6 +29,42 @@ export const LendingModal: React.FC<LendingModalProps> = ({
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+
+  const dropdownRef = useRef<HTMLDivElement>(null);
+
+  const previousBorrowers = useMemo(() => {
+    const map = new Map<string, { name: string; phone?: string; count: number }>();
+    lendings.forEach((l) => {
+      const rawName = l.person_name?.trim();
+      if (!rawName) return;
+      const key = rawName.toLowerCase();
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+        if (!existing.phone && l.phone_number?.trim()) {
+          existing.phone = l.phone_number.trim();
+        }
+      } else {
+        map.set(key, {
+          name: rawName,
+          phone: l.phone_number?.trim() || undefined,
+          count: 1,
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [lendings]);
+
+  const filteredSuggestions = useMemo(() => {
+    const q = personName.trim().toLowerCase();
+    if (!q) return previousBorrowers;
+    const isExact = previousBorrowers.some((b) => b.name.toLowerCase() === q);
+    if (isExact) return previousBorrowers;
+    return previousBorrowers.filter(
+      (b) => b.name.toLowerCase().includes(q) || (b.phone && b.phone.includes(q))
+    );
+  }, [previousBorrowers, personName]);
 
   useEffect(() => {
     if (editingLending) {
@@ -51,9 +87,28 @@ export const LendingModal: React.FC<LendingModalProps> = ({
       setNotes('');
     }
     setError('');
+    setShowSuggestions(false);
   }, [editingLending, isOpen]);
 
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setShowSuggestions(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
   if (!isOpen) return null;
+
+  const handleSelectBorrower = (borrower: { name: string; phone?: string }) => {
+    setPersonName(borrower.name);
+    if (borrower.phone) {
+      setPhoneNumber(borrower.phone);
+    }
+    setShowSuggestions(false);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -134,22 +189,110 @@ export const LendingModal: React.FC<LendingModalProps> = ({
             </div>
           )}
 
-          {/* Borrower's Name */}
-          <div>
+          {/* Borrower's Name with Previous Borrowers Dropdown & Quick-Select Pills */}
+          <div ref={dropdownRef} className="relative">
             <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
               {isBn ? 'যাকে ধার দিয়েছেন তার নাম *' : "Lent To (Borrower's Name) *"}
             </label>
             <div className="relative">
-              <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
               <input
                 type="text"
                 required
-                placeholder={isBn ? 'যেমন: ফাহিম হোসেন, সাব্বির' : 'e.g. Fahim Hossain, Sabbir'}
+                placeholder={
+                  previousBorrowers.length > 0
+                    ? (isBn ? 'নাম লিখুন অথবা নিচের তালিকা থেকে বেছে নিন' : 'Type name or select from previous borrowers')
+                    : (isBn ? 'যেমন: ফাহিম হোসেন, সাব্বির' : 'e.g. Fahim Hossain, Sabbir')
+                }
                 value={personName}
-                onChange={(e) => setPersonName(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
+                onFocus={() => {
+                  if (previousBorrowers.length > 0) setShowSuggestions(true);
+                }}
+                onChange={(e) => {
+                  setPersonName(e.target.value);
+                  if (previousBorrowers.length > 0) setShowSuggestions(true);
+                }}
+                className={`w-full pl-10 ${
+                  previousBorrowers.length > 0 ? 'pr-9' : 'pr-4'
+                } py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-blue-500`}
               />
+              {previousBorrowers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowSuggestions((prev) => !prev)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 rounded-md transition"
+                  title={isBn ? 'আগের গ্রহীতাদের তালিকা দেখুন' : 'Show previous borrowers'}
+                >
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform ${showSuggestions ? 'rotate-180' : ''}`}
+                  />
+                </button>
+              )}
             </div>
+
+            {showSuggestions && filteredSuggestions.length > 0 && (
+              <div className="absolute z-30 left-0 right-0 mt-1.5 max-h-48 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
+                <div className="px-3 py-1.5 bg-blue-50/70 dark:bg-blue-950/30 text-[10px] font-bold text-blue-700 dark:text-blue-300 uppercase tracking-wider">
+                  {isBn
+                    ? `আগে যাদের ধার দিয়েছেন (${filteredSuggestions.length})`
+                    : `Previous Borrowers (${filteredSuggestions.length})`}
+                </div>
+                {filteredSuggestions.map((b) => {
+                  const isSelected = personName.trim().toLowerCase() === b.name.toLowerCase();
+                  return (
+                    <button
+                      key={b.name}
+                      type="button"
+                      onClick={() => handleSelectBorrower(b)}
+                      className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/30 transition ${
+                        isSelected ? 'bg-blue-50/80 dark:bg-blue-950/40' : ''
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                          <span>{b.name}</span>
+                          {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                        </div>
+                        {b.phone && (
+                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">{b.phone}</div>
+                        )}
+                      </div>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">
+                        {b.count} {isBn ? 'বার' : 'x'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {previousBorrowers.length > 0 && (
+              <div className="mt-2">
+                <span className="text-[10px] font-semibold text-slate-400 block mb-1">
+                  {isBn ? 'আগে যাদের ধার দিয়েছেন (ট্যাপ করে সিলেক্ট করুন):' : 'Quick select previous borrowers:'}
+                </span>
+                <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                  {previousBorrowers.map((b) => {
+                    const isSelected = personName.trim().toLowerCase() === b.name.toLowerCase();
+                    return (
+                      <button
+                        key={b.name}
+                        type="button"
+                        onClick={() => handleSelectBorrower(b)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                          isSelected
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                            : 'bg-blue-50/70 dark:bg-blue-950/30 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-900/60 hover:bg-blue-100 dark:hover:bg-blue-900/50'
+                        }`}
+                      >
+                        <User className="w-3 h-3 shrink-0 opacity-80" />
+                        <span>{b.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Amount & Payment Method (Cash or bKash) */}
