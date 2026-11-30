@@ -13,8 +13,10 @@ export default defineConfig(() => {
         registerType: 'prompt', // Safe PWA update flow: prompt user before reloading
         includeAssets: [
           'favicon.ico',
+          'favicon-v2.ico',
           'favicon.svg',
           'apple-touch-icon.png',
+          'apple-touch-icon-v2.png',
           'icon.svg',
           'icon-192x192.png',
           'icon-512x512.png',
@@ -23,7 +25,12 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'app-icon-192-v2.png',
+          'app-icon-512-v2.png',
+          'app-maskable-192-v2.png',
+          'app-maskable-512-v2.png',
           'logo.png',
+          'app-emblem-transparent.png',
         ],
         manifest: {
           id: '/',
@@ -39,52 +46,34 @@ export default defineConfig(() => {
           categories: ['finance', 'productivity', 'utilities'],
           icons: [
             {
-              src: '/icon-192x192.png',
+              src: '/app-icon-192-v2.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/icon-512x512.png',
+              src: '/app-icon-512-v2.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/maskable-192x192.png',
+              src: '/app-maskable-192-v2.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'maskable',
             },
             {
-              src: '/maskable-512x512.png',
+              src: '/app-maskable-512-v2.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
             },
             {
-              src: '/apple-touch-icon.png',
+              src: '/apple-touch-icon-v2.png',
               sizes: '180x180',
               type: 'image/png',
               purpose: 'any',
-            },
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
             },
           ],
           shortcuts: [
@@ -93,19 +82,20 @@ export default defineConfig(() => {
               short_name: 'Expense',
               description: 'Record a new personal or office expense',
               url: '/?action=expense',
-              icons: [{ src: '/icon-192x192.png', sizes: '192x192' }],
+              icons: [{ src: '/app-icon-192-v2.png', sizes: '192x192', type: 'image/png' }],
             },
             {
               name: 'Add Income',
               short_name: 'Income',
               description: 'Record new income or revenue',
               url: '/?action=income',
-              icons: [{ src: '/icon-192x192.png', sizes: '192x192' }],
+              icons: [{ src: '/app-icon-192-v2.png', sizes: '192x192', type: 'image/png' }],
             },
           ],
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           runtimeCaching: [
             {

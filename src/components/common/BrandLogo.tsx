@@ -8,27 +8,30 @@ interface BrandLogoProps {
 
 /**
  * Official App Icon Mark
- * Uses the crisp rounded-square app icon matching the mobile launcher icon.
+ * Transparent emblem that blends seamlessly with any light or dark background.
  */
 export const GrowthMarkIcon: React.FC<{ className?: string; size?: number }> = ({
   className = '',
   size = 28,
-}) => (
-  <img
-    src="/icon-192x192.png"
-    alt="My Finance Manager"
-    width={size}
-    height={size}
-    className={`shrink-0 rounded-xl bg-white object-contain shadow-xs ring-1 ring-slate-200/80 dark:ring-slate-700/60 ${className}`}
-  />
-);
+}) => {
+  const widthPx = Math.round(size * 1.28);
+  return (
+    <img
+      src="/app-emblem-transparent.png"
+      alt="My Finance Manager"
+      width={widthPx}
+      height={size}
+      className={`shrink-0 bg-transparent object-contain dark:drop-shadow-[0_0_4px_rgba(255,255,255,0.45)] ${className}`}
+    />
+  );
+};
 
 export const BrandLogo: React.FC<BrandLogoProps> = ({
   className = '',
   iconOnly = false,
   size = 'md',
 }) => {
-  const iconPixel = size === 'sm' ? 26 : size === 'lg' ? 38 : 30;
+  const iconPixel = size === 'sm' ? 24 : size === 'lg' ? 36 : 28;
 
   return (
     <div className={`flex items-center gap-2 sm:gap-2.5 bg-transparent select-none min-w-0 ${className}`}>

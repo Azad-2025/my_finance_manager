@@ -112,9 +112,9 @@ export const SplashScreen: React.FC = () => {
           className="flex items-center justify-center"
         >
           <img
-            src="/assets/aistudio/image_e11f9498.png"
+            src="/logo.png"
             alt="My Finance Manager"
-            className="w-64 sm:w-72 h-auto object-contain"
+            className="w-64 sm:w-72 h-auto object-contain bg-transparent"
           />
         </motion.div>
 

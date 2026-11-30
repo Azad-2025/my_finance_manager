@@ -30,7 +30,7 @@ export const PWAUpdatePrompt: React.FC = () => {
 
   if (!needRefresh) return null;
 
-  const handleUpdate = () => {
+  const handleUpdate = async () => {
     if (syncing) {
       alert(
         isBn
@@ -39,8 +39,22 @@ export const PWAUpdatePrompt: React.FC = () => {
       );
       return;
     }
+    try {
+      // Pre-fetch fresh manifest and v2 icons so the browser immediately registers updated app metadata
+      await Promise.allSettled([
+        fetch('/manifest.webmanifest', { cache: 'reload' }),
+        fetch('/app-icon-192-v2.png', { cache: 'reload' }),
+        fetch('/app-icon-512-v2.png', { cache: 'reload' }),
+      ]);
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        await reg?.update().catch(() => {});
+      }
+    } catch {
+      // Ignore cache pre-refresh errors and proceed cleanly with update
+    }
     // Activate waiting Service Worker cleanly
-    updateServiceWorker(true);
+    await updateServiceWorker(true);
   };
 
   const handleDismiss = () => {

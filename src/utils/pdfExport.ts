@@ -134,14 +134,48 @@ async function ensureFontsLoaded(): Promise<void> {
   }
 }
 
-async function loadProfileAvatar(src?: string): Promise<HTMLImageElement | null> {
+async function loadImageSafe(src?: string, timeoutMs = 1800): Promise<HTMLImageElement | null> {
   if (!src) return null;
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
     const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+    img.crossOrigin = 'anonymous';
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
     img.src = src;
   });
+}
+
+let cachedBrandLogoImg: HTMLImageElement | null = null;
+
+async function loadBrandLogo(): Promise<HTMLImageElement | null> {
+  if (cachedBrandLogoImg && cachedBrandLogoImg.complete && cachedBrandLogoImg.naturalWidth > 0) {
+    return cachedBrandLogoImg;
+  }
+  const img = await loadImageSafe('/app-emblem-transparent.png');
+  if (img) {
+    cachedBrandLogoImg = img;
+  }
+  return img;
+}
+
+async function loadProfileAvatar(src?: string): Promise<HTMLImageElement | null> {
+  return loadImageSafe(src);
+}
+
+async function createPDFBuilder(avatarSrc?: string): Promise<CanvasPDFBuilder> {
+  const [avatarImg, brandLogoImg] = await Promise.all([
+    loadProfileAvatar(avatarSrc),
+    loadBrandLogo(),
+  ]);
+  return new CanvasPDFBuilder(avatarImg, brandLogoImg);
 }
 
 function getDhakaTimestamp(): string {
@@ -185,9 +219,11 @@ class CanvasPDFBuilder {
   private ctx!: CanvasRenderingContext2D;
   private cursorY = 0; // in mm
   private avatarImg: HTMLImageElement | null = null;
+  private brandLogoImg: HTMLImageElement | null = null;
 
-  constructor(avatarImg: HTMLImageElement | null = null) {
+  constructor(avatarImg: HTMLImageElement | null = null, brandLogoImg: HTMLImageElement | null = null) {
     this.avatarImg = avatarImg;
+    this.brandLogoImg = brandLogoImg;
     this.addPage();
   }
 
@@ -235,20 +271,53 @@ class CanvasPDFBuilder {
     ctx.fillStyle = opts.accentColor;
     ctx.fillRect(0, mm(bannerH - 2), mm(PAGE_W_MM), mm(2));
 
+    // Reserve space for right-side profile avatar & metadata
+    let rightTextX = PAGE_W_MM - MARGIN_X_MM;
+    if (this.avatarImg) {
+      rightTextX = PAGE_W_MM - MARGIN_X_MM - 15 - 3.5;
+    }
+
+    // Left: Transparent Brand Logo blended onto header + Brand Title & Subtitle
+    let textLeftMm = MARGIN_X_MM;
+    if (this.brandLogoImg) {
+      const logoHMm = 14.5;
+      const ratio =
+        this.brandLogoImg.naturalWidth > 0 && this.brandLogoImg.naturalHeight > 0
+          ? this.brandLogoImg.naturalWidth / this.brandLogoImg.naturalHeight
+          : 1.28;
+      const logoWMm = logoHMm * ratio;
+      const logoYMm = (bannerH - 2 - logoHMm) / 2;
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(255, 255, 255, 0.45)';
+      ctx.shadowBlur = mm(1.0);
+      ctx.drawImage(
+        this.brandLogoImg,
+        mm(MARGIN_X_MM),
+        mm(logoYMm),
+        mm(logoWMm),
+        mm(logoHMm)
+      );
+      ctx.restore();
+
+      textLeftMm = MARGIN_X_MM + logoWMm + 3.6;
+    }
+
+    const maxLeftTextW = mm(Math.max(55, rightTextX - 48 - textLeftMm));
+
     // Left: Brand title
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
     ctx.fillStyle = '#ffffff';
-    this.setFont(15, '700');
-    ctx.fillText('MY FINANCE MANAGER', mm(MARGIN_X_MM), mm(12));
+    this.setFont(14.2, '700');
+    ctx.fillText('MY FINANCE MANAGER', mm(textLeftMm), mm(12.2), maxLeftTextW);
 
     // Left: Report subtitle (supports Bengali + English)
     ctx.fillStyle = opts.subtitleColor || '#cbd5e1';
-    this.setFont(8.8, '600');
-    ctx.fillText(opts.subtitle, mm(MARGIN_X_MM), mm(19.5));
+    this.setFont(8.4, '600');
+    ctx.fillText(opts.subtitle, mm(textLeftMm), mm(19.5), maxLeftTextW);
 
     // Right: Profile photo (if uploaded) + Account Holder & BST timestamp
-    let rightTextX = PAGE_W_MM - MARGIN_X_MM;
     if (this.avatarImg) {
       const diameterMm = 15;
       const radiusMm = diameterMm / 2;
@@ -647,9 +716,8 @@ export async function exportOfficeExpensesToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   const ownTotal =
     summary.ownMoneyTotal ??
@@ -764,11 +832,10 @@ export async function exportSalaryAdvanceStatementToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const employeeName = options.employeeName || profile.name || 'Employee';
   const employeePhone = options.employeePhone || profile.phone || '';
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   const isUnifiedSalaryReport = options.baseSalary !== undefined;
 
@@ -1057,9 +1124,8 @@ export async function exportMoneyLentReportToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   builder.drawHeaderBanner({
     subtitle: 'MONEY LENT REPORT & RECEIVABLES STATEMENT (ধার দেওয়া হিসাব)',
@@ -1184,9 +1250,8 @@ export async function exportBorrowedAndRepaidReportToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   builder.drawHeaderBanner({
     subtitle: 'MONEY BORROWED & REPAID STATEMENT (ধার নেওয়া ও পরিশোধের বিবরণী)',
@@ -1310,9 +1375,8 @@ export async function exportPersonalExpensesToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   const totalAmount = expenses.reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
   const catTotals: Record<string, number> = {};
@@ -1387,9 +1451,8 @@ export async function exportIncomeToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   const totalIncome = incomes.reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
   const catTotals: Record<string, number> = {};
@@ -1460,9 +1523,8 @@ export async function exportTransactionsToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   let totalIncome = 0;
   let totalPersonal = 0;
@@ -1552,9 +1614,8 @@ export async function exportUniversalFinancialArchiveToPDF(data: {
 }) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
-  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder(avatarImg);
+  const builder = await createPDFBuilder(profile.avatar);
 
   const totalBalance = data.accounts.reduce((s, a) => s + Number(a.balance || 0), 0);
   const totalIncome = data.transactions
