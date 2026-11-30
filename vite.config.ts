@@ -28,10 +28,10 @@ export default defineConfig(() => {
         manifest: {
           id: '/',
           name: 'My Finance Manager',
-          short_name: 'Finance',
+          short_name: 'My Finance Manager',
           description: 'Personal finance and expense management web application in BDT (৳).',
           theme_color: '#059669',
-          background_color: '#0f172a',
+          background_color: '#ffffff',
           display: 'standalone',
           orientation: 'portrait-primary',
           start_url: '/',
