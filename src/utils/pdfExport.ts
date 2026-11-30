@@ -8,6 +8,7 @@ import {
   Lending,
   LendingCollection,
   Account,
+  MonthlySalary,
 } from '../types/finance';
 import { formatDate } from './formatters';
 import { getSavedUserProfile } from '../lib/supabase';
@@ -133,6 +134,16 @@ async function ensureFontsLoaded(): Promise<void> {
   }
 }
 
+async function loadProfileAvatar(src?: string): Promise<HTMLImageElement | null> {
+  if (!src) return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
 function getDhakaTimestamp(): string {
   return new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Dhaka',
@@ -173,8 +184,10 @@ class CanvasPDFBuilder {
   private pages: HTMLCanvasElement[] = [];
   private ctx!: CanvasRenderingContext2D;
   private cursorY = 0; // in mm
+  private avatarImg: HTMLImageElement | null = null;
 
-  constructor() {
+  constructor(avatarImg: HTMLImageElement | null = null) {
+    this.avatarImg = avatarImg;
     this.addPage();
   }
 
@@ -234,17 +247,48 @@ class CanvasPDFBuilder {
     this.setFont(8.8, '600');
     ctx.fillText(opts.subtitle, mm(MARGIN_X_MM), mm(19.5));
 
-    // Right: Account Holder & BST timestamp
+    // Right: Profile photo (if uploaded) + Account Holder & BST timestamp
+    let rightTextX = PAGE_W_MM - MARGIN_X_MM;
+    if (this.avatarImg) {
+      const diameterMm = 15;
+      const radiusMm = diameterMm / 2;
+      const centerXMm = PAGE_W_MM - MARGIN_X_MM - radiusMm;
+      const centerYMm = 14;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(mm(centerXMm), mm(centerYMm), mm(radiusMm), 0, Math.PI * 2);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(
+        this.avatarImg,
+        mm(centerXMm - radiusMm),
+        mm(centerYMm - radiusMm),
+        mm(diameterMm),
+        mm(diameterMm)
+      );
+      ctx.restore();
+
+      // Subtle ring around profile photo
+      ctx.beginPath();
+      ctx.arc(mm(centerXMm), mm(centerYMm), mm(radiusMm), 0, Math.PI * 2);
+      ctx.strokeStyle = opts.accentColor || '#10b981';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      rightTextX = PAGE_W_MM - MARGIN_X_MM - diameterMm - 3.5;
+    }
+
     ctx.textAlign = 'right';
     if (opts.rightTitle) {
       ctx.fillStyle = '#ffffff';
       this.setFont(8.5, '700');
-      ctx.fillText(opts.rightTitle, mm(PAGE_W_MM - MARGIN_X_MM), mm(12));
+      ctx.fillText(opts.rightTitle, mm(rightTextX), mm(12));
     }
 
     ctx.fillStyle = '#94a3b8';
     this.setFont(7.5, '400');
-    ctx.fillText(opts.rightMeta, mm(PAGE_W_MM - MARGIN_X_MM), mm(19.5));
+    ctx.fillText(opts.rightMeta, mm(rightTextX), mm(19.5));
 
     ctx.textAlign = 'left';
     this.cursorY = bannerH + 6;
@@ -593,6 +637,8 @@ export interface PDFExportOptions {
   totalExpense: number;
   totalReimbursed: number;
   pendingReimbursement: number;
+  ownMoneyTotal?: number;
+  officeCashTotal?: number;
 }
 
 export async function exportOfficeExpensesToPDF(
@@ -601,63 +647,77 @@ export async function exportOfficeExpensesToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
+
+  const ownTotal =
+    summary.ownMoneyTotal ??
+    expenses
+      .filter((t) => t.office_fund_source !== 'office_cash')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const officeCashTotal =
+    summary.officeCashTotal ??
+    expenses
+      .filter((t) => t.office_fund_source === 'office_cash')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
 
   builder.drawHeaderBanner({
     subtitle: 'OFFICE EXPENSES & REIMBURSEMENT REPORT (অফিস খরচ ও বিল রিপোর্ট)',
     subtitleColor: '#fde68a',
     accentColor: '#d97706',
-    rightTitle: profile.name ? `Account: ${profile.name}` : undefined,
-    rightMeta: `Generated: ${generatedAt} (BST)`,
+    rightTitle: profile.name ? `${profile.name}` : undefined,
+    rightMeta: `${profile.phone ? profile.phone + ' · ' : ''}Generated: ${generatedAt} (BST)`,
   });
 
   builder.drawKPICards([
-    { label: 'TOTAL OFFICE EXPENSES', value: formatCurrency(summary.totalExpense), color: '#d97706' },
-    { label: 'TOTAL REIMBURSED', value: formatCurrency(summary.totalReimbursed), color: '#059669' },
-    { label: 'PENDING RECEIVABLE', value: formatCurrency(summary.pendingReimbursement), color: '#e11d48' },
-    { label: 'REPORT PERIOD', value: summary.periodTitle || 'All Time', color: '#1e293b' },
+    { label: 'TOTAL OFFICE EXPENSE (মোট)', value: formatCurrency(summary.totalExpense), color: '#1e293b' },
+    { label: 'OWN MONEY (নিজের টাকায়)', value: formatCurrency(ownTotal), color: '#d97706' },
+    { label: 'OFFICE CASH (অফিসের টাকায়)', value: formatCurrency(officeCashTotal), color: '#0284c7' },
+    { label: 'PENDING RECEIVABLE (পাওনা)', value: formatCurrency(summary.pendingReimbursement), color: '#e11d48' },
   ]);
 
   const rows = expenses.map((tx, idx) => {
-    const reimbursed = Number(tx.reimbursed_amount || 0);
-    const pending = Math.max(0, Number(tx.amount || 0) - reimbursed);
+    const isOfficeCash = tx.office_fund_source === 'office_cash';
+    const fundLabel = isOfficeCash ? 'অফিসের টাকায়' : 'নিজের টাকায়';
+    const reimbursed = isOfficeCash ? 0 : Number(tx.reimbursed_amount || 0);
+    const pending = isOfficeCash ? 0 : Math.max(0, Number(tx.amount || 0) - reimbursed);
     return [
       (idx + 1).toString(),
       formatDate(tx.date),
       tx.description || '-',
+      fundLabel,
       tx.category || 'Office',
-      tx.project_name || '-',
       tx.payment_method || '-',
       formatCurrency(tx.amount),
-      formatCurrency(reimbursed),
-      formatCurrency(pending),
-      tx.reimbursement_status || 'Not Submitted',
+      isOfficeCash ? '-' : formatCurrency(reimbursed),
+      isOfficeCash ? '-' : formatCurrency(pending),
+      isOfficeCash ? 'Office Paid' : (tx.reimbursement_status || 'Not Submitted'),
     ];
   });
 
   if (rows.length === 0) {
-    rows.push(['-', '-', 'No office expense records found', '-', '-', '-', formatCurrency(0), formatCurrency(0), formatCurrency(0), '-']);
+    rows.push(['-', '-', 'No office expense records found', '-', '-', '-', formatCurrency(0), '-', '-', '-']);
   }
 
   builder.drawTable({
     columns: [
       { header: '#', widthMm: 7, align: 'center' },
-      { header: 'Date', widthMm: 19 },
+      { header: 'Date', widthMm: 18 },
       { header: 'Description', widthMm: 'auto' },
-      { header: 'Category', widthMm: 19 },
-      { header: 'Project', widthMm: 16 },
+      { header: 'Fund Source', widthMm: 21, align: 'center' },
+      { header: 'Category', widthMm: 20 },
       { header: 'Paid Via', widthMm: 15 },
-      { header: 'Amount', widthMm: 20, align: 'right', bold: true },
-      { header: 'Reimbursed', widthMm: 19, align: 'right' },
-      { header: 'Pending', widthMm: 19, align: 'right', bold: true, color: '#d97706' },
+      { header: 'Amount', widthMm: 19, align: 'right', bold: true },
+      { header: 'Reimbursed', widthMm: 18, align: 'right' },
+      { header: 'Pending', widthMm: 18, align: 'right', bold: true, color: '#d97706' },
       { header: 'Status', widthMm: 20, align: 'center' },
     ],
     rows,
     footerRow: [
       '',
       '',
-      'Total',
+      `Total (${summary.periodTitle || 'All Time'})`,
       '',
       '',
       '',
@@ -668,7 +728,7 @@ export async function exportOfficeExpensesToPDF(
     ],
     headerBg: '#1e293b',
     footerTextColor: '#0f172a',
-    fontSizePt: 7.4,
+    fontSizePt: 7.2,
   });
 
   const dateStr = new Date().toISOString().slice(0, 10);
@@ -677,7 +737,7 @@ export async function exportOfficeExpensesToPDF(
 }
 
 // ============================================================================
-// 2. SALARY ADVANCE & SETTLEMENT STATEMENT PDF
+// 2. SALARY & OFFICE EXPENSE RECONCILIATION STATEMENT PDF (বেতন ও অগ্রিম)
 // ============================================================================
 
 export interface SalaryAdvancePDFOptions {
@@ -687,6 +747,14 @@ export interface SalaryAdvancePDFOptions {
   totalSalaryAdjusted: number;
   outstandingAdvance: number;
   salaryMonthFilter?: string;
+  // Enhanced Monthly Salary + Own Office Expense Reconciliation fields
+  monthLabel?: string;
+  baseSalary?: number;
+  ownOfficeExpenseTotal?: number;
+  grossSalaryPayable?: number;
+  netRemainingSalary?: number;
+  monthlySalaries?: MonthlySalary[];
+  ownOfficeExpenses?: Transaction[];
 }
 
 export async function exportSalaryAdvanceStatementToPDF(
@@ -696,11 +764,183 @@ export async function exportSalaryAdvanceStatementToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const employeeName = options.employeeName || profile.name || 'Employee';
   const employeePhone = options.employeePhone || profile.phone || '';
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
 
+  const isUnifiedSalaryReport = options.baseSalary !== undefined;
+
+  if (isUnifiedSalaryReport) {
+    const baseSalary = Number(options.baseSalary || 0);
+    const ownExpense = Number(options.ownOfficeExpenseTotal || 0);
+    const grossPayable = options.grossSalaryPayable ?? baseSalary + ownExpense;
+    const totalAdvance = Number(options.totalAdvanceReceived || 0);
+    const netRemaining = options.netRemainingSalary ?? grossPayable - totalAdvance;
+    const periodText = options.monthLabel || 'All Months';
+
+    builder.drawHeaderBanner({
+      subtitle: `SALARY & OFFICE EXPENSE STATEMENT (বেতন ও হিসাব বিবরণী · ${periodText})`,
+      subtitleColor: '#a7f3d0',
+      accentColor: '#10b981',
+      rightTitle: employeeName,
+      rightMeta: `${employeePhone ? employeePhone + ' · ' : ''}Generated: ${generatedAt} (BST)`,
+    });
+
+    builder.drawKPICards([
+      { label: 'MONTHLY SALARY (মূল বেতন)', value: formatCurrency(baseSalary), color: '#1e293b' },
+      { label: '+ OWN OFFICE EXP (নিজের খরচ)', value: formatCurrency(ownExpense), color: '#d97706' },
+      { label: '- SALARY ADVANCE (অগ্রিম)', value: formatCurrency(totalAdvance), color: '#e11d48' },
+      {
+        label: 'NET PAYABLE (অবশিষ্ট প্রাপ্য)',
+        value: formatCurrency(netRemaining),
+        color: netRemaining >= 0 ? '#059669' : '#dc2626',
+      },
+    ]);
+
+    // Net Salary Calculation Formula Summary Table
+    builder.drawSectionTitle(`1. Salary & Reimbursement Calculation Summary (${periodText})`);
+    builder.drawTable({
+      columns: [
+        { header: 'Step', widthMm: 14, align: 'center' },
+        { header: 'Calculation Component (হিসাবের বিবরণ)', widthMm: 'auto', bold: true },
+        { header: 'Operation', widthMm: 26, align: 'center' },
+        { header: 'Amount (BDT)', widthMm: 36, align: 'right', bold: true },
+      ],
+      rows: [
+        ['1', 'মাসিক মূল বেতন (Monthly Base Salary)', 'Base (+)', formatCurrency(baseSalary)],
+        ['2', 'নিজের টাকায় অফিস খরচ (Own-Money Office Expenses)', 'Add (+)', `+ ${formatCurrency(ownExpense)}`],
+        ['3', 'মোট প্রাপ্য বেতন (Gross Salary Payable = Base + Own Expense)', 'Subtotal (=)', formatCurrency(grossPayable)],
+        ['4', 'অগ্রিম বেতন গ্রহণ (Less: Salary Advances Taken)', 'Deduct (-)', `- ${formatCurrency(totalAdvance)}`],
+      ],
+      footerRow: [
+        '=',
+        netRemaining >= 0
+          ? 'অবশিষ্ট প্রাপ্য নিট বেতন (Net Remaining Salary Payable)'
+          : 'অতিরিক্ত অগ্রিম গৃহীত (Excess Advance Balance)',
+        'NET PAYABLE',
+        formatCurrency(netRemaining),
+      ],
+      headerBg: '#0f172a',
+      footerTextColor: netRemaining >= 0 ? '#059669' : '#dc2626',
+    });
+
+    // Section 2: Monthly Base Salary Entries
+    const salaryList = options.monthlySalaries || [];
+    builder.drawSectionTitle('2. Monthly Base Salary Records (মাসিক মূল বেতনের হিসাব)');
+    const salRows = salaryList.map((s, idx) => [
+      (idx + 1).toString(),
+      s.salary_month,
+      s.notes || 'Monthly Base Salary',
+      formatDate(s.created_at.slice(0, 10)),
+      formatCurrency(s.amount),
+    ]);
+    if (salRows.length === 0) {
+      salRows.push(['-', periodText, 'No monthly base salary entry recorded for this period', '-', formatCurrency(0)]);
+    }
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Salary Month', widthMm: 32, bold: true },
+        { header: 'Notes / Description', widthMm: 'auto' },
+        { header: 'Recorded Date', widthMm: 28 },
+        { header: 'Amount', widthMm: 30, align: 'right', bold: true, color: '#059669' },
+      ],
+      rows: salRows,
+      footerRow: ['', '', 'Total Base Salary', '', formatCurrency(baseSalary)],
+      headerBg: '#1e293b',
+    });
+
+    // Section 3: Own-Money Office Expenses
+    const ownExpList = options.ownOfficeExpenses || [];
+    builder.drawSectionTitle('3. Own-Money Office Expenses Added to Salary (নিজের টাকায় অফিস খরচ)');
+    const expRows = ownExpList.map((tx, idx) => {
+      const pending = Math.max(0, Number(tx.amount || 0) - Number(tx.reimbursed_amount || 0));
+      return [
+        (idx + 1).toString(),
+        formatDate(tx.date),
+        tx.description || '-',
+        tx.category || 'Office',
+        tx.payment_method || '-',
+        formatCurrency(pending),
+      ];
+    });
+    if (expRows.length === 0) {
+      expRows.push(['-', '-', 'No unpaid own-money office expenses for this period', '-', '-', formatCurrency(0)]);
+    }
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Date', widthMm: 24 },
+        { header: 'Description', widthMm: 'auto' },
+        { header: 'Category', widthMm: 28 },
+        { header: 'Paid Via', widthMm: 22 },
+        { header: 'Payable Amt', widthMm: 28, align: 'right', bold: true, color: '#d97706' },
+      ],
+      rows: expRows,
+      footerRow: ['', '', 'Total Own-Money Office Expenses Added', '', '', formatCurrency(ownExpense)],
+      headerBg: '#b45309',
+      footerTextColor: '#b45309',
+    });
+
+    // Section 4: Salary Advances Taken
+    builder.drawSectionTitle('4. Salary Advances Received from Office (গৃহীত অগ্রিম বেতন)');
+    const advancesRows = advances.map((adv, idx) => [
+      (idx + 1).toString(),
+      formatDate(adv.date),
+      adv.purpose || 'Salary Advance',
+      adv.received_from || 'Office Manager',
+      adv.payment_method || 'Cash',
+      formatCurrency(adv.amount),
+    ]);
+    if (advancesRows.length === 0) {
+      advancesRows.push(['-', '-', 'No salary advances taken for this period', '-', '-', formatCurrency(0)]);
+    }
+    builder.drawTable({
+      columns: [
+        { header: '#', widthMm: 8, align: 'center' },
+        { header: 'Date', widthMm: 24 },
+        { header: 'Purpose / Note', widthMm: 'auto' },
+        { header: 'Received From', widthMm: 32 },
+        { header: 'Method', widthMm: 24 },
+        { header: 'Advance Amt', widthMm: 28, align: 'right', bold: true, color: '#e11d48' },
+      ],
+      rows: advancesRows,
+      footerRow: ['', '', 'Total Salary Advances Deducted', '', '', formatCurrency(totalAdvance)],
+      headerBg: '#be123c',
+      footerTextColor: '#be123c',
+    });
+
+    const summaryCallout =
+      netRemaining >= 0
+        ? `অবশিষ্ট প্রাপ্য বেতন: ${formatCurrency(netRemaining)} (মূল বেতন ${formatCurrency(baseSalary)} + নিজের খরচ ${formatCurrency(ownExpense)} − অগ্রিম ${formatCurrency(totalAdvance)})`
+        : `অতিরিক্ত অগ্রিম গৃহীত: ${formatCurrency(Math.abs(netRemaining))} (মোট প্রাপ্য ${formatCurrency(grossPayable)} − অগ্রিম ${formatCurrency(totalAdvance)})`;
+
+    builder.drawCalloutBox({
+      text: summaryCallout,
+      bgColor: netRemaining >= 0 ? '#ecfdf5' : '#fef3c7',
+      borderColor: netRemaining >= 0 ? '#10b981' : '#f59e0b',
+      textColor: '#0f172a',
+    });
+
+    builder.drawSignatures({
+      leftTitle: 'Employee Signature',
+      leftSub: employeeName,
+      rightTitle: 'Authorized Office Accounts / HR',
+      rightSub: 'Signature & Date',
+    });
+
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const cleanName = employeeName.replace(/[^a-zA-Z0-9]/g, '_') || 'Employee';
+    builder.save(
+      `Salary_Statement_${cleanName}_${dateStr}.pdf`,
+      'Official Monthly Salary & Expense Reconciliation Statement · Confidential'
+    );
+    return;
+  }
+
+  // Legacy fallback (if called solely with advance & adjustment summary)
   builder.drawHeaderBanner({
     subtitle: 'SALARY ADVANCE & SETTLEMENT STATEMENT (অগ্রিম বেতন ও সমন্বয়)',
     subtitleColor: '#a7f3d0',
@@ -795,7 +1035,7 @@ export async function exportSalaryAdvanceStatementToPDF(
   const cleanName = employeeName.replace(/[^a-zA-Z0-9]/g, '_') || 'Employee';
   builder.save(
     `Salary_Advance_Statement_${cleanName}_${dateStr}.pdf`,
-    'Official Salary Advance & Adjustment Statement · Confidential'
+    'Official Salary & Advance Statement · Confidential'
   );
 }
 
@@ -817,8 +1057,9 @@ export async function exportMoneyLentReportToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
 
   builder.drawHeaderBanner({
     subtitle: 'MONEY LENT REPORT & RECEIVABLES STATEMENT (ধার দেওয়া হিসাব)',
@@ -943,8 +1184,9 @@ export async function exportBorrowedAndRepaidReportToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
 
   builder.drawHeaderBanner({
     subtitle: 'MONEY BORROWED & REPAID STATEMENT (ধার নেওয়া ও পরিশোধের বিবরণী)',
@@ -1068,8 +1310,9 @@ export async function exportPersonalExpensesToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
 
   const totalAmount = expenses.reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
   const catTotals: Record<string, number> = {};
@@ -1144,8 +1387,9 @@ export async function exportIncomeToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
 
   const totalIncome = incomes.reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
   const catTotals: Record<string, number> = {};
@@ -1216,8 +1460,9 @@ export async function exportTransactionsToPDF(
 ) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
 
   let totalIncome = 0;
   let totalPersonal = 0;
@@ -1307,8 +1552,9 @@ export async function exportUniversalFinancialArchiveToPDF(data: {
 }) {
   await ensureFontsLoaded();
   const profile = getSavedUserProfile();
+  const avatarImg = await loadProfileAvatar(profile.avatar);
   const generatedAt = getDhakaTimestamp();
-  const builder = new CanvasPDFBuilder();
+  const builder = new CanvasPDFBuilder(avatarImg);
 
   const totalBalance = data.accounts.reduce((s, a) => s + Number(a.balance || 0), 0);
   const totalIncome = data.transactions

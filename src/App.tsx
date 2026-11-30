@@ -43,6 +43,7 @@ import { LoansView } from './views/LoansView';
 import {
   Transaction,
   TransactionType,
+  OfficeFundSource,
   Borrowing,
   Lending,
   Category,
@@ -74,6 +75,7 @@ function MainLayout() {
   // Modal States
   const [transactionModalOpen, setTransactionModalOpen] = useState(false);
   const [transactionModalType, setTransactionModalType] = useState<TransactionType>('personal_expense');
+  const [transactionOfficeFundSource, setTransactionOfficeFundSource] = useState<OfficeFundSource>('personal_cash');
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
 
   const [borrowingModalOpen, setBorrowingModalOpen] = useState(false);
@@ -118,15 +120,20 @@ function MainLayout() {
   };
 
   // Handlers for launching modals
-  const handleOpenAddTransaction = (initialType: TransactionType = 'personal_expense') => {
+  const handleOpenAddTransaction = (
+    initialType: TransactionType = 'personal_expense',
+    fundSource: OfficeFundSource = 'personal_cash'
+  ) => {
     setEditingTransaction(null);
     setTransactionModalType(initialType);
+    setTransactionOfficeFundSource(fundSource);
     setTransactionModalOpen(true);
   };
 
   const handleEditTransaction = (tx: Transaction) => {
     setEditingTransaction(tx);
     setTransactionModalType(tx.type);
+    setTransactionOfficeFundSource(tx.office_fund_source || 'personal_cash');
     setTransactionModalOpen(true);
   };
 
@@ -219,7 +226,9 @@ function MainLayout() {
 
           {currentView === 'office' && (
             <OfficeExpensesView
-              onOpenAddOfficeExpense={() => handleOpenAddTransaction('office_expense')}
+              onOpenAddOfficeExpense={(fundSource = 'personal_cash') =>
+                handleOpenAddTransaction('office_expense', fundSource)
+              }
               onEditTransaction={handleEditTransaction}
               onOpenReimbursementModal={handleOpenReimbursementModal}
             />
@@ -304,6 +313,7 @@ function MainLayout() {
         isOpen={transactionModalOpen}
         onClose={() => setTransactionModalOpen(false)}
         initialType={transactionModalType}
+        initialOfficeFundSource={transactionOfficeFundSource}
         editingTransaction={editingTransaction}
       />
 

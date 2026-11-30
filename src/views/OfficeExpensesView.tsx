@@ -4,43 +4,46 @@ import {
   Plus,
   Download,
   Filter,
-  CheckCircle2,
-  Clock,
   AlertCircle,
   FileCheck,
   Edit2,
   Trash2,
   Wallet,
   Calendar,
-  FileSpreadsheet,
   Coins,
-  ArrowDownRight,
   TrendingDown,
-  Layers,
   Info,
   X,
+  Banknote,
+  Calculator,
+  Briefcase,
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { useLanguage } from '../context/LanguageContext';
-import { Transaction, SalaryAdvance, SalaryAdjustment } from '../types/finance';
+import {
+  Transaction,
+  SalaryAdvance,
+  MonthlySalary,
+  OfficeFundSource,
+} from '../types/finance';
 import { formatBDT, formatDate } from '../utils/formatters';
 import { exportOfficeExpensesToPDF, exportSalaryAdvanceStatementToPDF } from '../utils/pdfExport';
 
 interface OfficeExpensesViewProps {
-  onOpenAddOfficeExpense: () => void;
+  onOpenAddOfficeExpense: (fundSource?: OfficeFundSource) => void;
   onEditTransaction: (tx: Transaction) => void;
   onOpenReimbursementModal: (tx: Transaction) => void;
 }
 
 type PeriodFilterType = 'all' | 'today' | 'week' | 'month';
-type MainTabType = 'office_expenses' | 'salary_advance';
+type FundFilterType = 'all' | 'personal_cash' | 'office_cash';
+type MainTabType = 'office_expenses' | 'salary';
 
 /**
  * Calculates start of day, start of week (Monday), and start of month in Asia/Dhaka (UTC+6)
  */
 function getDhakaDateBoundaries() {
   const now = new Date();
-  // Get current YYYY-MM-DD in Asia/Dhaka
   const dhakaDateStr = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Dhaka',
     year: 'numeric',
@@ -50,17 +53,15 @@ function getDhakaDateBoundaries() {
 
   const [yearStr, monthStr, dayStr] = dhakaDateStr.split('-');
   const year = parseInt(yearStr, 10);
-  const month = parseInt(monthStr, 10) - 1; // 0-indexed
+  const month = parseInt(monthStr, 10) - 1;
   const day = parseInt(dayStr, 10);
 
   const today = dhakaDateStr;
-
-  // First day of current month in Dhaka
+  const currentMonth = `${yearStr}-${monthStr}`;
   const startOfMonth = `${yearStr}-${monthStr}-01`;
 
-  // Start of week (Monday) in Dhaka
   const dhakaDate = new Date(year, month, day);
-  const dayOfWeek = dhakaDate.getDay(); // 0 is Sunday, 1 is Monday
+  const dayOfWeek = dhakaDate.getDay();
   const distanceToMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
   const mondayDate = new Date(dhakaDate);
   mondayDate.setDate(dhakaDate.getDate() - distanceToMonday);
@@ -71,7 +72,21 @@ function getDhakaDateBoundaries() {
     day: '2-digit',
   }).format(mondayDate);
 
-  return { today, startOfWeek, startOfMonth };
+  return { today, currentMonth, startOfWeek, startOfMonth };
+}
+
+function formatMonthLabel(ym: string, isBn: boolean): string {
+  if (ym === 'all') return isBn ? 'সকল মাস' : 'All Months';
+  const parts = ym.split('-');
+  if (parts.length !== 2) return ym;
+  const y = Number(parts[0]);
+  const m = Number(parts[1]) - 1;
+  if (isNaN(y) || isNaN(m)) return ym;
+  const d = new Date(y, m, 1);
+  return d.toLocaleDateString(isBn ? 'bn-BD' : 'en-US', {
+    month: 'long',
+    year: 'numeric',
+  });
 }
 
 export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
@@ -84,29 +99,42 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
     deleteTransaction,
     salaryAdvances,
     salaryAdjustments,
-    salaryAdvanceSummary,
+    monthlySalaries,
     addSalaryAdvance,
     updateSalaryAdvance,
     deleteSalaryAdvance,
-    recordSalaryAdjustment,
     deleteSalaryAdjustment,
+    addMonthlySalary,
+    updateMonthlySalary,
+    deleteMonthlySalary,
   } = useFinance();
   const { language } = useLanguage();
   const isBn = language === 'bn';
 
-  // Navigation Tab: Office Expenses vs Salary Advance
+  const { currentMonth } = useMemo(() => getDhakaDateBoundaries(), []);
+
+  // Navigation Tab: Office Expenses vs Salary (বেতন)
   const [activeTab, setActiveTab] = useState<MainTabType>('office_expenses');
 
   // Office Expenses Filters
   const [periodFilter, setPeriodFilter] = useState<PeriodFilterType>('all');
+  const [fundFilter, setFundFilter] = useState<FundFilterType>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [projectFilter, setProjectFilter] = useState<string>('all');
   const [deletingTxId, setDeletingTxId] = useState<string | null>(null);
 
-  // Salary Advance State & Modals
-  const [salaryMonthFilter, setSalaryMonthFilter] = useState<string>('all');
+  // Salary Tab State & Modals
+  const [selectedSalaryMonth, setSelectedSalaryMonth] = useState<string>(currentMonth);
+  const [isSalaryModalOpen, setIsSalaryModalOpen] = useState(false);
+  const [editingMonthlySalary, setEditingMonthlySalary] = useState<MonthlySalary | null>(null);
+  const [salMonth, setSalMonth] = useState(currentMonth);
+  const [salAmount, setSalAmount] = useState('');
+  const [salNotes, setSalNotes] = useState('');
+  const [salFormError, setSalFormError] = useState('');
+  const [deletingSalaryId, setDeletingSalaryId] = useState<string | null>(null);
+
+  // Salary Advance Modals
   const [isAddAdvanceModalOpen, setIsAddAdvanceModalOpen] = useState(false);
-  const [isAdjustSalaryModalOpen, setIsAdjustSalaryModalOpen] = useState(false);
   const [editingAdvance, setEditingAdvance] = useState<SalaryAdvance | null>(null);
   const [deletingAdvanceId, setDeletingAdvanceId] = useState<string | null>(null);
   const [deletingAdjustmentId, setDeletingAdjustmentId] = useState<string | null>(null);
@@ -118,16 +146,6 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
   const [advReceivedFrom, setAdvReceivedFrom] = useState('Office Manager');
   const [advPaymentMethod, setAdvPaymentMethod] = useState('Cash');
   const [advFormError, setAdvFormError] = useState('');
-
-  // Salary Adjustment Form state
-  const [adjAmount, setAdjAmount] = useState('');
-  const [adjDate, setAdjDate] = useState(() => getDhakaDateBoundaries().today);
-  const [adjSalaryMonth, setAdjSalaryMonth] = useState(() => {
-    const now = new Date();
-    return `${now.toLocaleString('en-US', { month: 'long' })} ${now.getFullYear()}`;
-  });
-  const [adjNotes, setAdjNotes] = useState('');
-  const [adjFormError, setAdjFormError] = useState('');
 
   // All office expenses
   const officeExpenses = useMemo(() => {
@@ -143,77 +161,232 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
     return Array.from(set);
   }, [officeExpenses]);
 
-  // Lifetime Totals (preserved across period changes)
-  const { totalExpense, totalReimbursed, pendingReimbursement } = useMemo(() => {
-    let exp = 0;
-    let reimb = 0;
+  // Lifetime Totals Split: Own Money vs Office Cash
+  const {
+    totalExpense,
+    ownMoneyTotal,
+    officeCashTotal,
+    totalReimbursed,
+    pendingReimbursement,
+    ownMoneyCount,
+    officeCashCount,
+  } = useMemo(() => {
+    let total = 0;
+    let ownTotal = 0;
+    let officeTotal = 0;
+    let ownReimb = 0;
+    let ownCount = 0;
+    let officeCount = 0;
+
     officeExpenses.forEach((t) => {
-      exp += Number(t.amount);
-      reimb += Number(t.reimbursed_amount || 0);
+      const amt = Number(t.amount || 0);
+      total += amt;
+      if (t.office_fund_source === 'office_cash') {
+        officeTotal += amt;
+        officeCount += 1;
+      } else {
+        ownTotal += amt;
+        ownReimb += Number(t.reimbursed_amount || 0);
+        ownCount += 1;
+      }
     });
+
     return {
-      totalExpense: exp,
-      totalReimbursed: reimb,
-      pendingReimbursement: Math.max(0, exp - reimb),
+      totalExpense: total,
+      ownMoneyTotal: ownTotal,
+      officeCashTotal: officeTotal,
+      totalReimbursed: ownReimb,
+      pendingReimbursement: Math.max(0, ownTotal - ownReimb),
+      ownMoneyCount: ownCount,
+      officeCashCount: officeCount,
     };
   }, [officeExpenses]);
 
-  // Filtered List based on Period, Status, and Project
+  // Filtered List based on Period, Fund Source, Status, and Project
   const filteredList = useMemo(() => {
     const { today, startOfWeek, startOfMonth } = getDhakaDateBoundaries();
 
     return officeExpenses.filter((t) => {
-      // 1. Period filter (Asia/Dhaka)
       if (periodFilter === 'today' && t.date !== today) return false;
       if (periodFilter === 'week' && (t.date < startOfWeek || t.date > today)) return false;
       if (periodFilter === 'month' && (t.date < startOfMonth || t.date > today)) return false;
 
-      // 2. Status filter
-      if (statusFilter !== 'all' && t.reimbursement_status !== statusFilter) return false;
+      const source = t.office_fund_source || 'personal_cash';
+      if (fundFilter !== 'all' && source !== fundFilter) return false;
 
-      // 3. Project filter
+      if (statusFilter !== 'all' && t.reimbursement_status !== statusFilter) return false;
       if (projectFilter !== 'all' && t.project_name !== projectFilter) return false;
 
       return true;
     });
-  }, [officeExpenses, periodFilter, statusFilter, projectFilter]);
+  }, [officeExpenses, periodFilter, fundFilter, statusFilter, projectFilter]);
 
-  // Filtered period total
   const filteredPeriodTotal = useMemo(() => {
     return filteredList.reduce((acc, t) => acc + Number(t.amount || 0), 0);
   }, [filteredList]);
 
-  // Handler for Direct PDF Export
+  // Handler for Office Expenses PDF Export
   const handleExportPDF = () => {
     let periodTitle = 'All Time';
     if (periodFilter === 'today') periodTitle = 'Today';
     else if (periodFilter === 'week') periodTitle = 'This Week (Mon-Sun)';
     else if (periodFilter === 'month') periodTitle = 'This Month';
 
+    const filtOwn = filteredList
+      .filter((t) => t.office_fund_source !== 'office_cash')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+    const filtOffice = filteredList
+      .filter((t) => t.office_fund_source === 'office_cash')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+    const filtReimb = filteredList
+      .filter((t) => t.office_fund_source !== 'office_cash')
+      .reduce((s, t) => s + Number(t.reimbursed_amount || 0), 0);
+
     exportOfficeExpensesToPDF(filteredList, {
       periodTitle,
-      totalExpense,
-      totalReimbursed,
-      pendingReimbursement,
+      totalExpense: filtOwn + filtOffice,
+      totalReimbursed: filtReimb,
+      pendingReimbursement: Math.max(0, filtOwn - filtReimb),
+      ownMoneyTotal: filtOwn,
+      officeCashTotal: filtOffice,
     });
   };
 
-  // Handler for Salary Advance Statement PDF Export
-  const handleExportSalaryAdvancePDF = () => {
-    exportSalaryAdvanceStatementToPDF(
-      salaryAdvances,
-      salaryAdjustments,
-      {
-        totalAdvanceReceived: salaryAdvanceSummary.totalAdvanceReceived,
-        totalSalaryAdjusted: salaryAdvanceSummary.totalSalaryAdjusted,
-        outstandingAdvance: salaryAdvanceSummary.outstandingAdvance,
-        salaryMonthFilter,
+  // =========================================================================
+  // SALARY TAB RECONCILIATION LOGIC (বেতন হিসাব)
+  // =========================================================================
+  const availableSalaryMonths = useMemo(() => {
+    const set = new Set<string>([currentMonth]);
+    monthlySalaries.forEach((m) => {
+      if (m.salary_month) set.add(m.salary_month);
+    });
+    salaryAdvances.forEach((a) => {
+      if (a.date && a.date.length >= 7) set.add(a.date.slice(0, 7));
+    });
+    officeExpenses.forEach((t) => {
+      if (t.office_fund_source !== 'office_cash' && t.date && t.date.length >= 7) {
+        set.add(t.date.slice(0, 7));
       }
+    });
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [currentMonth, monthlySalaries, salaryAdvances, officeExpenses]);
+
+  // Records filtered by selectedSalaryMonth
+  const periodMonthlySalaries = useMemo(() => {
+    if (selectedSalaryMonth === 'all') return monthlySalaries;
+    return monthlySalaries.filter((m) => m.salary_month === selectedSalaryMonth);
+  }, [monthlySalaries, selectedSalaryMonth]);
+
+  const periodOwnOfficeExpenses = useMemo(() => {
+    return officeExpenses.filter((t) => {
+      if (t.office_fund_source === 'office_cash') return false;
+      const pending = Math.max(0, Number(t.amount || 0) - Number(t.reimbursed_amount || 0));
+      if (pending <= 0) return false;
+      if (selectedSalaryMonth === 'all') return true;
+      return t.date.startsWith(selectedSalaryMonth);
+    });
+  }, [officeExpenses, selectedSalaryMonth]);
+
+  const periodSalaryAdvances = useMemo(() => {
+    if (selectedSalaryMonth === 'all') return salaryAdvances;
+    return salaryAdvances.filter((a) => a.date.startsWith(selectedSalaryMonth));
+  }, [salaryAdvances, selectedSalaryMonth]);
+
+  // Exact 5-step Salary Formula
+  const salaryCalculation = useMemo(() => {
+    const baseSalary = periodMonthlySalaries.reduce((sum, s) => sum + Number(s.amount || 0), 0);
+    const ownOfficeExpenseTotal = periodOwnOfficeExpenses.reduce(
+      (sum, t) => sum + Math.max(0, Number(t.amount || 0) - Number(t.reimbursed_amount || 0)),
+      0
     );
+    const grossPayable = baseSalary + ownOfficeExpenseTotal;
+    const totalAdvances = periodSalaryAdvances.reduce((sum, a) => sum + Number(a.amount || 0), 0);
+    const netRemaining = grossPayable - totalAdvances;
+
+    return {
+      baseSalary,
+      ownOfficeExpenseTotal,
+      grossPayable,
+      totalAdvances,
+      netRemaining,
+    };
+  }, [periodMonthlySalaries, periodOwnOfficeExpenses, periodSalaryAdvances]);
+
+  // Handler for Unified Salary Statement PDF Export
+  const handleExportSalaryPDF = () => {
+    const monthLabel = formatMonthLabel(selectedSalaryMonth, isBn);
+    exportSalaryAdvanceStatementToPDF(periodSalaryAdvances, salaryAdjustments, {
+      monthLabel,
+      baseSalary: salaryCalculation.baseSalary,
+      ownOfficeExpenseTotal: salaryCalculation.ownOfficeExpenseTotal,
+      grossSalaryPayable: salaryCalculation.grossPayable,
+      totalAdvanceReceived: salaryCalculation.totalAdvances,
+      totalSalaryAdjusted: salaryAdjustments.reduce((s, a) => s + Number(a.amount || 0), 0),
+      outstandingAdvance: Math.max(0, salaryCalculation.totalAdvances - salaryCalculation.grossPayable),
+      netRemainingSalary: salaryCalculation.netRemaining,
+      monthlySalaries: periodMonthlySalaries,
+      ownOfficeExpenses: periodOwnOfficeExpenses,
+    });
+  };
+
+  // Monthly Salary Modal handlers
+  const handleOpenAddMonthlySalary = () => {
+    setEditingMonthlySalary(null);
+    setSalMonth(selectedSalaryMonth === 'all' ? currentMonth : selectedSalaryMonth);
+    setSalAmount('');
+    setSalNotes('');
+    setSalFormError('');
+    setIsSalaryModalOpen(true);
+  };
+
+  const handleOpenEditMonthlySalary = (item: MonthlySalary) => {
+    setEditingMonthlySalary(item);
+    setSalMonth(item.salary_month);
+    setSalAmount(String(item.amount));
+    setSalNotes(item.notes || '');
+    setSalFormError('');
+    setIsSalaryModalOpen(true);
+  };
+
+  const handleSaveMonthlySalary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSalFormError('');
+    const amt = parseFloat(salAmount);
+    if (!amt || isNaN(amt) || amt <= 0) {
+      setSalFormError(isBn ? 'দয়া করে সঠিক বেতনের পরিমাণ লিখুন' : 'Please enter a valid salary amount greater than 0');
+      return;
+    }
+    if (!salMonth) {
+      setSalFormError(isBn ? 'দয়া করে মাস নির্বাচন করুন' : 'Please select a salary month');
+      return;
+    }
+
+    try {
+      if (editingMonthlySalary) {
+        await updateMonthlySalary({
+          ...editingMonthlySalary,
+          salary_month: salMonth,
+          amount: amt,
+          notes: salNotes.trim() || undefined,
+        });
+      } else {
+        await addMonthlySalary({
+          salary_month: salMonth,
+          amount: amt,
+          notes: salNotes.trim() || undefined,
+        });
+      }
+      setSelectedSalaryMonth(salMonth);
+      setIsSalaryModalOpen(false);
+      setEditingMonthlySalary(null);
+    } catch (err: any) {
+      setSalFormError(err.message || 'Failed to save monthly salary');
+    }
   };
 
   // Salary advance handlers
   const handleOpenAddAdvance = () => {
+    setEditingAdvance(null);
     setAdvAmount('');
     setAdvDate(getDhakaDateBoundaries().today);
     setAdvPurpose('');
@@ -273,55 +446,6 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
     setIsAddAdvanceModalOpen(true);
   };
 
-  const handleOpenAdjustSalary = () => {
-    setAdjAmount('');
-    setAdjDate(getDhakaDateBoundaries().today);
-    const now = new Date();
-    setAdjSalaryMonth(`${now.toLocaleString('en-US', { month: 'long' })} ${now.getFullYear()}`);
-    setAdjNotes('');
-    setAdjFormError('');
-    setIsAdjustSalaryModalOpen(true);
-  };
-
-  const handleSaveSalaryAdjustment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAdjFormError('');
-    const amt = parseFloat(adjAmount);
-    if (!amt || isNaN(amt) || amt <= 0) {
-      setAdjFormError(isBn ? 'সঠিক সমন্বয় পরিমাণ দিন' : 'Please enter a valid adjustment amount');
-      return;
-    }
-    if (amt > salaryAdvanceSummary.outstandingAdvance) {
-      setAdjFormError(
-        isBn
-          ? `সমন্বয়ের পরিমাণ বকেয়া অগ্রিমের (${formatBDT(salaryAdvanceSummary.outstandingAdvance)}) চেয়ে বেশি হতে পারে না`
-          : `Adjustment amount cannot exceed outstanding advance balance (${formatBDT(salaryAdvanceSummary.outstandingAdvance)})`
-      );
-      return;
-    }
-
-    try {
-      await recordSalaryAdjustment({
-        amount: amt,
-        adjustment_date: adjDate,
-        salary_month: adjSalaryMonth.trim(),
-        notes: adjNotes.trim() || undefined,
-      });
-      setIsAdjustSalaryModalOpen(false);
-    } catch (err: any) {
-      setAdjFormError(err.message || 'Error recording salary adjustment');
-    }
-  };
-
-  // Unique months in salary adjustments for filter
-  const uniqueSalaryMonths = useMemo(() => {
-    const set = new Set<string>();
-    salaryAdjustments.forEach((adj) => {
-      if (adj.salary_month) set.add(adj.salary_month);
-    });
-    return Array.from(set);
-  }, [salaryAdjustments]);
-
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-16">
       {/* Top Segmented Navigation Tabs */}
@@ -340,20 +464,20 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('salary_advance')}
+          onClick={() => setActiveTab('salary')}
           className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs sm:text-sm font-bold transition ${
-            activeTab === 'salary_advance'
+            activeTab === 'salary'
               ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-xs'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <Wallet className="w-4 h-4 shrink-0" />
-          <span>{isBn ? 'অগ্রিম বেতন' : 'Salary Advance'}</span>
+          <span>{isBn ? 'বেতন' : 'Salary'}</span>
         </button>
       </div>
 
       {/* ========================================================================= */}
-      {/* TAB 1: OFFICE EXPENSES MANAGEMENT */}
+      {/* TAB 1: OFFICE EXPENSES MANAGEMENT (Own Money vs Office Cash) */}
       {/* ========================================================================= */}
       {activeTab === 'office_expenses' && (
         <div className="space-y-6">
@@ -366,12 +490,11 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
               </h2>
               <p className="text-xs text-slate-500">
                 {isBn
-                  ? 'অফিস প্রজেক্টের খরচ ও রিইমবার্সমেন্ট দাবি'
-                  : 'Segregated office project expenses & reimbursement claims receivable'}
+                  ? 'নিজের টাকায় অফিস খরচ (বেতন/বিলে প্রাপ্য) এবং অফিসের টাকায় অফিস খরচ আলাদাভাবে পরিচালনা করুন'
+                  : 'Track own-money reimbursable expenses separately from expenses paid with office cash'}
               </p>
             </div>
-            <div className="flex items-center gap-2 self-stretch sm:self-auto">
-              {/* Direct PDF Export Button */}
+            <div className="flex items-center gap-2 flex-wrap self-stretch sm:self-auto">
               <button
                 type="button"
                 onClick={handleExportPDF}
@@ -383,58 +506,114 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onOpenAddOfficeExpense}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
+                onClick={() => onOpenAddOfficeExpense('office_cash')}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
               >
-                <Plus className="w-4 h-4" />
-                <span>{isBn ? '+ অফিস খরচ যোগ করুন' : '+ Add Office Expense'}</span>
+                <Plus className="w-3.5 h-3.5" />
+                <span>{isBn ? 'অফিসের টাকায় খরচ' : 'Office Cash Expense'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenAddOfficeExpense('personal_cash')}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{isBn ? 'নিজের টাকায় খরচ' : 'Own Money Expense'}</span>
               </button>
             </div>
           </div>
 
-          {/* Lifetime Summary KPI Cards (Always preserved) */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          {/* 4 Summary KPI Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
               <span className="text-[11px] font-semibold text-slate-500">
-                {isBn ? 'মোট অফিস খরচ' : 'Total Office Expenses'}
+                {isBn ? 'মোট অফিস খরচ (সকল)' : 'Total Office Expenses'}
               </span>
-              <div className="text-2xl font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 mt-1">
+              <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
                 {formatBDT(totalExpense)}
               </div>
               <span className="text-[10px] text-slate-400">
-                {isBn ? `${officeExpenses.length}টি মোট ভাউচার রসিদ` : `${officeExpenses.length} total office receipts`}
+                {isBn ? `${officeExpenses.length}টি মোট ভাউচার রসিদ` : `${officeExpenses.length} total office entries`}
               </span>
             </div>
 
-            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-              <span className="text-[11px] font-semibold text-slate-500">
-                {isBn ? 'মোট রিইমবার্সড গৃহীত' : 'Total Reimbursed'}
-              </span>
-              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
-                {formatBDT(totalReimbursed)}
-              </div>
-              <span className="text-[10px] text-slate-400">
-                {isBn ? 'অ্যাকাউন্টে সরাসরি ক্রেডিট হয়েছে' : 'Credited directly to your account'}
-              </span>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 shadow-xs">
+            <div className="p-4 rounded-2xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 shadow-xs">
               <span className="text-[11px] font-bold text-amber-800 dark:text-amber-300">
-                {isBn ? 'বকেয়া রিইমবার্সমেন্ট পাওনা' : 'Pending Reimbursement Receivable'}
+                {isBn ? 'নিজের টাকায় অফিস খরচ' : 'Own-Money Office Expenses'}
               </span>
-              <div className="text-2xl font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 mt-1">
-                {formatBDT(pendingReimbursement)}
+              <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 mt-1">
+                {formatBDT(ownMoneyTotal)}
               </div>
               <span className="text-[10px] text-amber-700/80 dark:text-amber-400/80">
-                {isBn ? 'অফিসের নিকট আপনার পাওনা টাকা' : 'Amount owed to you by office'}
+                {isBn ? `${ownMoneyCount}টি এন্ট্রি · বেতন/বিলে যোগ হবে` : `${ownMoneyCount} entries · Reimbursable`}
+              </span>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-sky-50/60 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-900/60 shadow-xs">
+              <span className="text-[11px] font-bold text-sky-800 dark:text-sky-300">
+                {isBn ? 'অফিসের টাকায় অফিস খরচ' : 'Office-Cash Expenses'}
+              </span>
+              <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-sky-600 dark:text-sky-400 mt-1">
+                {formatBDT(officeCashTotal)}
+              </div>
+              <span className="text-[10px] text-sky-700/80 dark:text-sky-400/80">
+                {isBn ? `${officeCashCount}টি এন্ট্রি · অফিস ফান্ড থেকে ব্যয়` : `${officeCashCount} entries · Paid from office cash`}
+              </span>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/60 shadow-xs">
+              <span className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+                {isBn ? 'বকেয়া পাওনা (নিজের টাকা)' : 'Pending Receivable (Own Money)'}
+              </span>
+              <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
+                {formatBDT(pendingReimbursement)}
+              </div>
+              <span className="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
+                {isBn
+                  ? `পরিশোধিত: ${formatBDT(totalReimbursed)}`
+                  : `Already Reimbursed: ${formatBDT(totalReimbursed)}`}
               </span>
             </div>
           </div>
 
-          {/* Period Filter Strip & Status/Project Selectors */}
+          {/* Filters Strip */}
           <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
+            {/* Funding Source Tabs */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs font-semibold text-slate-500 mr-1 flex items-center gap-1">
+                  <Briefcase className="w-3.5 h-3.5 text-amber-500" />
+                  <span>{isBn ? 'খরচের উৎস:' : 'Fund Source:'}</span>
+                </span>
+                {(
+                  [
+                    { key: 'all', labelEn: 'All Expenses', labelBn: 'সকল খরচ' },
+                    { key: 'personal_cash', labelEn: 'Own Money', labelBn: 'নিজের টাকায়' },
+                    { key: 'office_cash', labelEn: 'Office Cash', labelBn: 'অফিসের টাকায়' },
+                  ] as const
+                ).map((ft) => (
+                  <button
+                    key={ft.key}
+                    type="button"
+                    onClick={() => setFundFilter(ft.key)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition active:scale-95 ${
+                      fundFilter === ft.key
+                        ? ft.key === 'office_cash'
+                          ? 'bg-sky-600 text-white shadow-xs'
+                          : ft.key === 'personal_cash'
+                          ? 'bg-amber-600 text-white shadow-xs'
+                          : 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-xs'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {isBn ? ft.labelBn : ft.labelEn}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              {/* Segmented Period Filter (Today / This Week / This Month / All) */}
+              {/* Segmented Period Filter */}
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-xs font-semibold text-slate-500 mr-1 flex items-center gap-1">
                   <Calendar className="w-3.5 h-3.5 text-amber-500" />
@@ -497,11 +676,10 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
               </div>
             </div>
 
-            {/* Filtered Period Indicator */}
-            {periodFilter !== 'all' && (
+            {(periodFilter !== 'all' || fundFilter !== 'all') && (
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
                 <span>
-                  {isBn ? 'ফিল্টারকৃত সময়কালের মোট খরচ:' : 'Filtered Period Office Expense:'}{' '}
+                  {isBn ? 'ফিল্টারকৃত মোট খরচ:' : 'Filtered Office Expense Total:'}{' '}
                   <strong className="text-amber-600 dark:text-amber-400 font-mono tabular-nums">
                     {formatBDT(filteredPeriodTotal)}
                   </strong>
@@ -516,8 +694,9 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
           {/* Office Expenses Records List */}
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
             {filteredList.map((tx) => {
+              const isOfficeCash = tx.office_fund_source === 'office_cash';
               const reimbursedAmount = Number(tx.reimbursed_amount || 0);
-              const pendingThis = Math.max(0, tx.amount - reimbursedAmount);
+              const pendingThis = isOfficeCash ? 0 : Math.max(0, tx.amount - reimbursedAmount);
               const isFully = tx.reimbursement_status === 'Fully Reimbursed';
 
               return (
@@ -526,21 +705,41 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   className="p-4 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
                         {tx.description}
                       </span>
+
+                      {/* Fund Source Badge */}
                       <span
-                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-md shrink-0 ${
-                          isFully
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300'
-                            : tx.reimbursement_status === 'Partially Reimbursed'
-                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300'
-                            : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
+                          isOfficeCash
+                            ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300'
+                            : 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300'
                         }`}
                       >
-                        {tx.reimbursement_status}
+                        {isOfficeCash
+                          ? isBn
+                            ? 'অফিসের টাকায়'
+                            : 'Office Cash'
+                          : isBn
+                          ? 'নিজের টাকায়'
+                          : 'Own Money'}
                       </span>
+
+                      {!isOfficeCash && (
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-md shrink-0 ${
+                            isFully
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300'
+                              : tx.reimbursement_status === 'Partially Reimbursed'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300'
+                              : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {tx.reimbursement_status}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 mt-1">
@@ -549,7 +748,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                         <>
                           <span>·</span>
                           <span className="font-semibold text-slate-700 dark:text-slate-300">
-                            Project: {tx.project_name}
+                            {isBn ? 'প্রজেক্ট:' : 'Project:'} {tx.project_name}
                           </span>
                         </>
                       )}
@@ -558,29 +757,36 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                       {tx.account_name && (
                         <>
                           <span>·</span>
-                          <span>Paid From: {tx.account_name}</span>
+                          <span>{isBn ? 'অ্যাকাউন্ট:' : 'Account:'} {tx.account_name}</span>
                         </>
                       )}
                       <span>·</span>
                       <span>{formatDate(tx.date)}</span>
                     </div>
 
-                    {/* Reimbursement progress detail */}
-                    <div className="mt-2 flex items-center gap-3 text-xs">
-                      <span className="text-slate-500">
-                        {isBn ? 'পরিশোধিত:' : 'Reimbursed:'}{' '}
-                        <strong className="text-emerald-600 font-mono tabular-nums">
-                          {formatBDT(reimbursedAmount)}
-                        </strong>
-                      </span>
-                      <span className="text-slate-400">|</span>
-                      <span className="text-slate-500">
-                        {isBn ? 'বকেয়া দাবি:' : 'Pending Claim:'}{' '}
-                        <strong className="text-amber-600 font-mono tabular-nums">
-                          {formatBDT(pendingThis)}
-                        </strong>
-                      </span>
-                    </div>
+                    {!isOfficeCash ? (
+                      <div className="mt-2 flex items-center gap-3 text-xs">
+                        <span className="text-slate-500">
+                          {isBn ? 'পরিশোধিত:' : 'Reimbursed:'}{' '}
+                          <strong className="text-emerald-600 font-mono tabular-nums">
+                            {formatBDT(reimbursedAmount)}
+                          </strong>
+                        </span>
+                        <span className="text-slate-400">|</span>
+                        <span className="text-slate-500">
+                          {isBn ? 'বকেয়া দাবি:' : 'Pending Claim:'}{' '}
+                          <strong className="text-amber-600 font-mono tabular-nums">
+                            {formatBDT(pendingThis)}
+                          </strong>
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="mt-1.5 text-[11px] text-sky-600 dark:text-sky-400 font-medium">
+                        {isBn
+                          ? 'অফিসের ফান্ড থেকে খরচ — বেতন বা ব্যক্তিগত পাওনায় যোগ হবে না'
+                          : 'Paid via Office Cash — Excluded from personal reimbursement & salary payable'}
+                      </div>
+                    )}
 
                     {tx.notes && <p className="text-[11px] text-slate-400 italic mt-1">"{tx.notes}"</p>}
                   </div>
@@ -588,12 +794,18 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   {/* Actions & Amount */}
                   <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 dark:border-slate-800">
                     <div className="text-left sm:text-right">
-                      <div className="text-sm sm:text-base font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                      <div
+                        className={`text-sm sm:text-base font-bold font-mono tabular-nums ${
+                          isOfficeCash
+                            ? 'text-sky-600 dark:text-sky-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
                         {formatBDT(tx.amount)}
                       </div>
                     </div>
 
-                    {!isFully && pendingThis > 0 && (
+                    {!isOfficeCash && !isFully && pendingThis > 0 && (
                       <button
                         type="button"
                         onClick={() => onOpenReimbursementModal(tx)}
@@ -638,41 +850,40 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* TAB 2: SALARY ADVANCE & ADJUSTMENTS */}
+      {/* TAB 2: SALARY & OFFICE EXPENSE RECONCILIATION (বেতন) */}
       {/* ========================================================================= */}
-      {activeTab === 'salary_advance' && (
+      {activeTab === 'salary' && (
         <div className="space-y-6">
           {/* Header */}
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div>
               <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <Wallet className="w-5 h-5 text-emerald-500" />
-                <span>{isBn ? 'অগ্রিম বেতন ও সমন্বয়' : 'Salary Advance & Adjustments'}</span>
+                <span>{isBn ? 'বেতন ও হিসাব সমন্বয়' : 'Salary & Advance Reconciliation'}</span>
               </h2>
               <p className="text-xs text-slate-500">
                 {isBn
-                  ? 'কোম্পানি থেকে অগ্রিম গ্রহণ ও বেতন সমন্বয় ট্র্যাকিং (আয় বা ব্যয়ের সাথে দ্বৈত গণনা মুক্ত)'
-                  : 'Track company advance loans and monthly salary deductions without affecting income ledgers'}
+                  ? 'মাসিক মূল বেতন + নিজের টাকায় অফিস খরচ − অগ্রিম বেতন গ্রহণ = অবশিষ্ট প্রাপ্য নিট বেতন'
+                  : 'Monthly Base Salary + Own-Money Office Expenses − Salary Advances = Net Salary Payable'}
               </p>
             </div>
             <div className="flex items-center gap-2 self-stretch sm:self-auto flex-wrap">
               <button
                 type="button"
-                onClick={handleExportSalaryAdvancePDF}
+                onClick={handleExportSalaryPDF}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 transition active:scale-95 shadow-xs"
-                title={isBn ? 'অগ্রিম বেতনের পিডিএফ স্টেটমেন্ট ডাউনলোড করুন' : 'Download clean PDF statement'}
+                title={isBn ? 'বেতন ও অফিস খরচের সম্পূর্ণ পিডিএফ ডাউনলোড করুন' : 'Download Salary Statement PDF'}
               >
                 <Download className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>{isBn ? 'এক্সপোর্ট (PDF)' : 'Export (PDF)'}</span>
               </button>
               <button
                 type="button"
-                onClick={handleOpenAdjustSalary}
-                disabled={salaryAdvanceSummary.outstandingAdvance <= 0}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs font-bold transition active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+                onClick={handleOpenAddMonthlySalary}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-emerald-700 hover:bg-slate-800 dark:hover:bg-emerald-600 text-white text-xs font-bold shadow-sm transition active:scale-95"
               >
-                <TrendingDown className="w-4 h-4" />
-                <span>{isBn ? '+ বেতন থেকে সমন্বয়' : '+ Adjust Salary'}</span>
+                <Banknote className="w-4 h-4" />
+                <span>{isBn ? '+ মাসিক বেতন যোগ করুন' : '+ Add Monthly Salary'}</span>
               </button>
               <button
                 type="button"
@@ -685,139 +896,304 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
             </div>
           </div>
 
-          {/* Accounting Rules Info Card */}
+          {/* Month Filter Selector */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
+            <div className="flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-emerald-500" />
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                {isBn ? 'বেতনের মাস নির্বাচন করুন:' : 'Select Salary Month:'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={selectedSalaryMonth}
+                onChange={(e) => setSelectedSalaryMonth(e.target.value)}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+              >
+                {availableSalaryMonths.map((m) => (
+                  <option key={m} value={m}>
+                    {formatMonthLabel(m, isBn)} ({m})
+                  </option>
+                ))}
+                <option value="all">{isBn ? 'সকল মাস (সর্বমোট হিসাব)' : 'All Months (Combined)'}</option>
+              </select>
+            </div>
+          </div>
+
+          {/* NET SALARY RECONCILIATION FORMULA CARD */}
+          <div className="p-5 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950 text-white border border-slate-800 shadow-md space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <Calculator className="w-5 h-5 text-emerald-400" />
+                <div>
+                  <h3 className="text-sm font-bold">
+                    {isBn
+                      ? `মাসিক বেতন ও হিসাব ফর্মুলা (${formatMonthLabel(selectedSalaryMonth, isBn)})`
+                      : `Net Salary Reconciliation (${formatMonthLabel(selectedSalaryMonth, isBn)})`}
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    {isBn
+                      ? 'মূল বেতন + নিজের টাকায় অফিস খরচ − অগ্রিম গ্রহণ = অবশিষ্ট প্রাপ্য'
+                      : 'Base Salary + Own-Money Office Expense − Advances = Net Payable'}
+                  </p>
+                </div>
+              </div>
+              <span className="self-start sm:self-center text-xs font-mono font-bold px-3 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                {selectedSalaryMonth === 'all' ? (isBn ? 'সর্বমোট' : 'All Time') : selectedSalaryMonth}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              {/* Step 1: Base Salary */}
+              <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
+                <span className="text-[10px] font-semibold text-slate-300 block">
+                  {isBn ? '১. মাসিক মূল বেতন' : '1. Base Salary'}
+                </span>
+                <div className="text-lg font-bold font-mono tabular-nums text-white mt-1">
+                  {formatBDT(salaryCalculation.baseSalary)}
+                </div>
+                <span className="text-[10px] text-slate-400">
+                  {periodMonthlySalaries.length} {isBn ? 'টি এন্ট্রি' : 'entry'}
+                </span>
+              </div>
+
+              {/* Step 2: + Own Office Expense */}
+              <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30">
+                <span className="text-[10px] font-semibold text-amber-300 block">
+                  {isBn ? '২. (+) নিজের টাকায় অফিস খরচ' : '2. (+) Own Office Expense'}
+                </span>
+                <div className="text-lg font-bold font-mono tabular-nums text-amber-400 mt-1">
+                  + {formatBDT(salaryCalculation.ownOfficeExpenseTotal)}
+                </div>
+                <span className="text-[10px] text-amber-200/70">
+                  {isBn ? 'অফিসের টাকায় খরচ বাদে' : 'Excludes office cash'}
+                </span>
+              </div>
+
+              {/* Step 3: = Gross Payable */}
+              <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
+                <span className="text-[10px] font-semibold text-slate-300 block">
+                  {isBn ? '৩. (=) মোট প্রাপ্য বেতন' : '3. (=) Gross Payable'}
+                </span>
+                <div className="text-lg font-bold font-mono tabular-nums text-sky-300 mt-1">
+                  {formatBDT(salaryCalculation.grossPayable)}
+                </div>
+                <span className="text-[10px] text-slate-400">
+                  {isBn ? 'বেতন + নিজের খরচ' : 'Salary + Own Exp'}
+                </span>
+              </div>
+
+              {/* Step 4: - Advances Taken */}
+              <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30">
+                <span className="text-[10px] font-semibold text-rose-300 block">
+                  {isBn ? '৪. (−) অগ্রিম বেতন গ্রহণ' : '4. (−) Salary Advances'}
+                </span>
+                <div className="text-lg font-bold font-mono tabular-nums text-rose-400 mt-1">
+                  − {formatBDT(salaryCalculation.totalAdvances)}
+                </div>
+                <span className="text-[10px] text-rose-200/70">
+                  {periodSalaryAdvances.length} {isBn ? 'বার গৃহীত' : 'advances'}
+                </span>
+              </div>
+
+              {/* Step 5: = Net Remaining Payable */}
+              <div
+                className={`p-3.5 rounded-xl border ${
+                  salaryCalculation.netRemaining >= 0
+                    ? 'bg-emerald-500/20 border-emerald-400/50'
+                    : 'bg-rose-500/20 border-rose-400/50'
+                }`}
+              >
+                <span className="text-[10px] font-bold text-emerald-200 block">
+                  {salaryCalculation.netRemaining >= 0
+                    ? isBn
+                      ? '৫. (=) অবশিষ্ট প্রাপ্য নিট বেতন'
+                      : '5. (=) Net Remaining Salary'
+                    : isBn
+                    ? '৫. (=) অতিরিক্ত অগ্রিম গ্রহণ'
+                    : '5. (=) Excess Advance Taken'}
+                </span>
+                <div
+                  className={`text-xl font-extrabold font-mono tabular-nums mt-1 ${
+                    salaryCalculation.netRemaining >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                  }`}
+                >
+                  {formatBDT(salaryCalculation.netRemaining)}
+                </div>
+                <span className="text-[10px] text-emerald-100/80">
+                  {isBn ? 'চূড়ান্ত প্রাপ্য হিসাব' : 'Final balance due'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Info Note */}
           <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
             <Info className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
             <p className="leading-relaxed">
-              {isBn ? (
-                <>
-                  <strong>অ্যাকাউন্টিং নীতি:</strong> অগ্রিম বেতন হলো কোম্পানি থেকে প্রাপ্ত ঋণ, যা নিয়মিত
-                  আয়ের অন্তর্ভুক্ত নয়। একইভাবে বেতন থেকে সমন্বয় কোনো ব্যক্তিগত ব্যয় নয়, বরং বকেয়া
-                  অগ্রিম ব্যালেন্স পরিশোধ।
-                </>
-              ) : (
-                <>
-                  <strong>Accounting Rule:</strong> Salary advances are company advance loans and not counted
-                  as monthly income. Similarly, monthly payroll adjustments deduct from outstanding advances
-                  without creating double-counted expenses.
-                </>
-              )}
+              {isBn
+                ? 'এখানে শুধুমাত্র "নিজের টাকায় অফিস খরচ" (যেগুলো এখনো আলাদাভাবে পরিশোধ হয়নি) আপনার মাসিক মূল বেতনের সাথে যোগ হয় এবং "অফিসের টাকায় খরচ" বাদ থাকে। মোট প্রাপ্য থেকে "অগ্রিম বেতন গ্রহণ" বাদ দিয়ে আপনার নিট প্রাপ্য বেতন স্বয়ংক্রিয়ভাবে হিসাব করা হয়।'
+                : 'Only unpaid "Own-Money" office expenses are added to your monthly base salary ("Office Cash" expenses are automatically excluded). Salary advances taken are deducted to calculate your exact net remaining salary.'}
             </p>
           </div>
 
-          {/* 3 KPI Summary Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-              <span className="text-[11px] font-semibold text-slate-500">
-                {isBn ? 'মোট গৃহীত অগ্রিম' : 'Total Advance Received'}
-              </span>
-              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-                {formatBDT(salaryAdvanceSummary.totalAdvanceReceived)}
-              </div>
-              <span className="text-[10px] text-slate-400">
-                {isBn
-                  ? `${salaryAdvances.length} বার অফিস থেকে প্রাপ্ত`
-                  : `${salaryAdvances.length} advance entries recorded`}
-              </span>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-              <span className="text-[11px] font-semibold text-slate-500">
-                {isBn ? 'মোট বেতন থেকে সমন্বয়' : 'Total Salary Adjusted'}
-              </span>
-              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
-                {formatBDT(salaryAdvanceSummary.totalSalaryAdjusted)}
-              </div>
-              <span className="text-[10px] text-slate-400">
-                {isBn
-                  ? `${salaryAdjustments.length} মাসের বেতন থেকে কর্তন`
-                  : `${salaryAdjustments.length} payroll deductions completed`}
-              </span>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/60 shadow-xs">
-              <span className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
-                {isBn ? 'বকেয়া অগ্রিম স্থিতি' : 'Outstanding Advance Balance'}
-              </span>
-              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
-                {formatBDT(salaryAdvanceSummary.outstandingAdvance)}
-              </div>
-              <span className="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
-                {salaryAdvanceSummary.outstandingAdvance > 0
-                  ? isBn
-                    ? 'পরবর্তী মাসের বেতন থেকে সমন্বয়যোগ্য'
-                    : 'Pending deduction in future salary'
-                  : isBn
-                  ? 'কোনো বকেয়া নেই (সম্পূর্ণ পরিশোধিত)'
-                  : 'All advances fully cleared'}
-              </span>
-            </div>
-          </div>
-
-          {/* Month Filter Selector */}
-          {uniqueSalaryMonths.length > 0 && (
-            <div className="flex items-center justify-between p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-              <div className="flex items-center gap-2">
-                <Filter className="w-4 h-4 text-emerald-500" />
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
-                  {isBn ? 'বেতনের মাস ফিল্টার:' : 'Filter by Salary Month:'}
-                </span>
-              </div>
-              <select
-                value={salaryMonthFilter}
-                onChange={(e) => setSalaryMonthFilter(e.target.value)}
-                className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-700 dark:text-slate-300 font-medium"
-              >
-                <option value="all">{isBn ? 'সকল মাস' : 'All Months'}</option>
-                {uniqueSalaryMonths.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {/* Split Sections: Salary Advances List & Salary Adjustments List */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Left: Advances Received */}
+          {/* Three Sections: Monthly Base Salary, Own-Money Office Expense Breakdown, Salary Advances History */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            {/* Column 1: Monthly Base Salary Records */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Coins className="w-4 h-4 text-emerald-500" />
-                  <span>{isBn ? 'গৃহীত অগ্রিম তালিকা' : 'Advances Received History'}</span>
+                  <Banknote className="w-4 h-4 text-emerald-500" />
+                  <span>{isBn ? 'মাসিক মূল বেতন' : 'Monthly Base Salary'}</span>
                 </h3>
-                <span className="text-xs text-slate-400">
-                  {salaryAdvances.length} {isBn ? 'টি রেকর্ড' : 'records'}
+                <button
+                  type="button"
+                  onClick={handleOpenAddMonthlySalary}
+                  className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline flex items-center gap-0.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{isBn ? 'যুক্ত করুন' : 'Add'}</span>
+                </button>
+              </div>
+
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {periodMonthlySalaries.map((sal) => (
+                  <div
+                    key={sal.id}
+                    className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                        {formatMonthLabel(sal.salary_month, isBn)}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                        {sal.notes || (isBn ? 'মাসিক মূল বেতন' : 'Monthly Base Salary')}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="text-sm font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {formatBDT(sal.amount)}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEditMonthlySalary(sal)}
+                        className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        title={isBn ? 'সম্পাদনা' : 'Edit'}
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeletingSalaryId(sal.id)}
+                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600"
+                        title={isBn ? 'মুছে ফেলুন' : 'Delete'}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                {periodMonthlySalaries.length === 0 && (
+                  <div className="p-8 text-center space-y-2">
+                    <p className="text-xs text-slate-400">
+                      {isBn ? 'এই মাসের মূল বেতন এখনো যুক্ত করা হয়নি।' : 'No monthly salary set for this period.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleOpenAddMonthlySalary}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-xs font-bold"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{isBn ? 'মাসিক বেতন যোগ করুন' : 'Set Monthly Salary'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Column 2: Own-Money Office Expenses Included */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Building2 className="w-4 h-4 text-amber-500" />
+                  <span>{isBn ? 'নিজের টাকায় অফিস খরচ' : 'Own-Money Office Exp'}</span>
+                </h3>
+                <span className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400">
+                  + {formatBDT(salaryCalculation.ownOfficeExpenseTotal)}
                 </span>
               </div>
 
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
-                {salaryAdvances.map((adv) => (
+                {periodOwnOfficeExpenses.map((tx) => {
+                  const pending = Math.max(0, Number(tx.amount || 0) - Number(tx.reimbursed_amount || 0));
+                  return (
+                    <div
+                      key={tx.id}
+                      className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                          {tx.description}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {formatDate(tx.date)} · {tx.category}
+                        </div>
+                      </div>
+                      <div className="text-sm font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 shrink-0">
+                        + {formatBDT(pending)}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {periodOwnOfficeExpenses.length === 0 && (
+                  <div className="p-8 text-center text-xs text-slate-400">
+                    {isBn
+                      ? 'এই মাসে বকেয়া নিজের টাকায় অফিস খরচ নেই।'
+                      : 'No unpaid own-money office expenses in this period.'}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Column 3: Salary Advances Received */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Coins className="w-4 h-4 text-rose-500" />
+                  <span>{isBn ? 'অগ্রিম বেতন গ্রহণ' : 'Salary Advances Taken'}</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={handleOpenAddAdvance}
+                  className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline flex items-center gap-0.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{isBn ? 'যুক্ত করুন' : 'Add'}</span>
+                </button>
+              </div>
+
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {periodSalaryAdvances.map((adv) => (
                   <div
                     key={adv.id}
-                    className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-3"
+                    className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-                          {adv.purpose}
-                        </span>
+                      <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                        {adv.purpose}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 mt-1">
+                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-slate-500 mt-0.5">
                         <span>{formatDate(adv.date)}</span>
                         <span>·</span>
-                        <span>{isBn ? 'প্রদানকারী:' : 'From:'} {adv.received_from}</span>
-                        <span>·</span>
-                        <span className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                          {adv.payment_method}
-                        </span>
+                        <span>{adv.payment_method}</span>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      <div className="text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                        {formatBDT(adv.amount)}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="text-sm font-bold font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                        − {formatBDT(adv.amount)}
                       </div>
                       <button
                         type="button"
@@ -839,85 +1215,186 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   </div>
                 ))}
 
-                {salaryAdvances.length === 0 && (
+                {periodSalaryAdvances.length === 0 && (
                   <div className="p-8 text-center text-xs text-slate-400">
-                    {isBn ? 'কোন অগ্রিম বেতনের রেকর্ড নেই।' : 'No salary advances recorded.'}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Right: Salary Adjustments / Payroll Deductions */}
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <TrendingDown className="w-4 h-4 text-emerald-500" />
-                  <span>{isBn ? 'বেতন সমন্বয় রেকর্ড' : 'Salary Adjustments Record'}</span>
-                </h3>
-                <span className="text-xs text-slate-400">
-                  {salaryAdjustments.length} {isBn ? 'টি সমন্বয়' : 'deductions'}
-                </span>
-              </div>
-
-              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
-                {salaryAdjustments
-                  .filter((adj) => salaryMonthFilter === 'all' || adj.salary_month === salaryMonthFilter)
-                  .map((adj) => (
-                    <div
-                      key={adj.id}
-                      className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs sm:text-sm font-bold text-emerald-600 dark:text-emerald-400">
-                            {adj.salary_month}
-                          </span>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/80 text-emerald-800 dark:text-emerald-300 font-semibold">
-                            {isBn ? 'সমন্বিত' : 'Adjusted'}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-[11px] text-slate-500 mt-1">
-                          <span>{isBn ? 'সমন্বয়ের তারিখ:' : 'Date:'} {formatDate(adj.adjustment_date)}</span>
-                          {adj.notes && (
-                            <>
-                              <span>·</span>
-                              <span className="truncate italic">"{adj.notes}"</span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <div className="text-sm font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                          -{formatBDT(adj.amount)}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setDeletingAdjustmentId(adj.id)}
-                          className="p-1 rounded-lg text-slate-400 hover:text-rose-600 transition"
-                          title={isBn ? 'সমন্বয় বাতিল' : 'Delete Adjustment'}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-
-                {salaryAdjustments.length === 0 && (
-                  <div className="p-8 text-center text-xs text-slate-400">
-                    {isBn
-                      ? 'এখনো কোন বেতন সমন্বয় করা হয়নি।'
-                      : 'No salary adjustments recorded yet.'}
+                    {isBn ? 'এই মাসে কোনো অগ্রিম বেতন নেওয়া হয়নি।' : 'No salary advances taken in this period.'}
                   </div>
                 )}
               </div>
             </div>
           </div>
+
+          {/* Historical Salary Adjustments if any exist */}
+          {salaryAdjustments.length > 0 && (
+            <div className="space-y-3 pt-2">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <TrendingDown className="w-4 h-4 text-emerald-500" />
+                  <span>{isBn ? 'পূর্ববর্তী বেতন সমন্বয় রেকর্ড' : 'Historical Salary Adjustments'}</span>
+                </h3>
+                <span className="text-xs text-slate-400">
+                  {salaryAdjustments.length} {isBn ? 'টি রেকর্ড' : 'records'}
+                </span>
+              </div>
+
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {salaryAdjustments.map((adj) => (
+                  <div
+                    key={adj.id}
+                    className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs sm:text-sm font-bold text-emerald-600 dark:text-emerald-400">
+                          {adj.salary_month}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/80 text-emerald-800 dark:text-emerald-300 font-semibold">
+                          {isBn ? 'সমন্বিত' : 'Adjusted'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-slate-500 mt-1">
+                        <span>{formatDate(adj.adjustment_date)}</span>
+                        {adj.notes && (
+                          <>
+                            <span>·</span>
+                            <span className="truncate italic">"{adj.notes}"</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="text-sm font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {formatBDT(adj.amount)}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setDeletingAdjustmentId(adj.id)}
+                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600 transition"
+                        title={isBn ? 'মুছে ফেলুন' : 'Delete'}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL 1: ADD / EDIT SALARY ADVANCE */}
+      {/* MODAL 1: ADD / EDIT MONTHLY BASE SALARY */}
+      {/* ========================================================================= */}
+      {isSalaryModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Banknote className="w-5 h-5 text-emerald-500" />
+                <span>
+                  {editingMonthlySalary
+                    ? isBn
+                      ? 'মাসিক বেতন সম্পাদনা'
+                      : 'Edit Monthly Salary'
+                    : isBn
+                    ? 'মাসিক মূল বেতন যোগ করুন'
+                    : 'Add Monthly Base Salary'}
+                </span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsSalaryModalOpen(false);
+                  setEditingMonthlySalary(null);
+                }}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {salFormError && (
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{salFormError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveMonthlySalary} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  {isBn ? 'বেতনের মাস *' : 'Salary Month *'}
+                </label>
+                <input
+                  type="month"
+                  required
+                  value={salMonth}
+                  onChange={(e) => setSalMonth(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  {isBn ? 'মাসিক মূল বেতন (BDT / ৳) *' : 'Monthly Base Salary (BDT / ৳) *'}
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  placeholder="13000"
+                  value={salAmount}
+                  onChange={(e) => setSalAmount(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm font-bold font-mono text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  {isBn ? 'নোট / বিবরণ (ঐচ্ছিক)' : 'Notes / Description (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  placeholder={isBn ? 'যেমন: মূল বেতন / মাসিক স্যালারি' : 'e.g., Base Monthly Salary'}
+                  value={salNotes}
+                  onChange={(e) => setSalNotes(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSalaryModalOpen(false);
+                    setEditingMonthlySalary(null);
+                  }}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                >
+                  {isBn ? 'বাতিল' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
+                >
+                  {editingMonthlySalary
+                    ? isBn
+                      ? 'আপডেট করুন'
+                      : 'Update'
+                    : isBn
+                    ? 'বেতন সংরক্ষণ করুন'
+                    : 'Save Salary'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 2: ADD / EDIT SALARY ADVANCE */}
       {/* ========================================================================= */}
       {isAddAdvanceModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
@@ -963,7 +1440,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   type="number"
                   step="any"
                   required
-                  placeholder="0.00"
+                  placeholder="5000"
                   value={advAmount}
                   onChange={(e) => setAdvAmount(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm font-bold font-mono text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
@@ -1022,7 +1499,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                 <input
                   type="text"
                   required
-                  placeholder={isBn ? 'যেমন: পারিবারিক জরুরি খরচ' : 'e.g., Medical emergency, Festival'}
+                  placeholder={isBn ? 'যেমন: অগ্রিম বেতন / জরুরি প্রয়োজন' : 'e.g., Advance salary, Personal need'}
                   value={advPurpose}
                   onChange={(e) => setAdvPurpose(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
@@ -1045,126 +1522,6 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
                 >
                   {editingAdvance ? (isBn ? 'আপডেট করুন' : 'Update') : (isBn ? 'সংরক্ষণ করুন' : 'Save Advance')}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
-      {/* MODAL 2: ADJUST SALARY MODAL */}
-      {/* ========================================================================= */}
-      {isAdjustSalaryModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <TrendingDown className="w-5 h-5 text-emerald-500" />
-                <span>{isBn ? 'মাসিক বেতন থেকে সমন্বয়' : 'Adjust from Monthly Salary'}</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setIsAdjustSalaryModalOpen(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/50 flex items-center justify-between text-xs">
-              <span className="text-slate-600 dark:text-slate-400">
-                {isBn ? 'বর্তমান বকেয়া অগ্রিম:' : 'Current Outstanding Advance:'}
-              </span>
-              <strong className="text-emerald-700 dark:text-emerald-300 font-mono text-sm">
-                {formatBDT(salaryAdvanceSummary.outstandingAdvance)}
-              </strong>
-            </div>
-
-            {adjFormError && (
-              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{adjFormError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleSaveSalaryAdjustment} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  {isBn ? 'সমন্বয়ের পরিমাণ (BDT) *' : 'Adjustment Amount (BDT) *'}
-                </label>
-                <input
-                  type="number"
-                  step="any"
-                  required
-                  placeholder="0.00"
-                  max={salaryAdvanceSummary.outstandingAdvance}
-                  value={adjAmount}
-                  onChange={(e) => setAdjAmount(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm font-bold font-mono text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
-                />
-                <span className="text-[10px] text-slate-400 mt-1 block">
-                  {isBn
-                    ? `সর্বোচ্চ সমন্বয় সম্ভব: ${formatBDT(salaryAdvanceSummary.outstandingAdvance)}`
-                    : `Max allowable adjustment: ${formatBDT(salaryAdvanceSummary.outstandingAdvance)}`}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                    {isBn ? 'বেতনের মাস *' : 'Salary Month *'}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g., November 2026"
-                    value={adjSalaryMonth}
-                    onChange={(e) => setAdjSalaryMonth(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                    {isBn ? 'সমন্বয়ের তারিখ *' : 'Adjustment Date *'}
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={adjDate}
-                    onChange={(e) => setAdjDate(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  {isBn ? 'নোট / রেফারেন্স' : 'Notes / Salary Slip Ref'}
-                </label>
-                <input
-                  type="text"
-                  placeholder={isBn ? 'যেমন: নভেম্বর মাসের বেতন স্লিপে কর্তন' : 'e.g., Deducted in salary voucher #89'}
-                  value={adjNotes}
-                  onChange={(e) => setAdjNotes(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setIsAdjustSalaryModalOpen(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                >
-                  {isBn ? 'বাতিল' : 'Cancel'}
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
-                >
-                  {isBn ? 'সমন্বয় নিশ্চিত করুন' : 'Confirm Adjustment'}
                 </button>
               </div>
             </form>
@@ -1199,6 +1556,40 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                 onClick={async () => {
                   await deleteTransaction(deletingTxId);
                   setDeletingTxId(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
+              >
+                {isBn ? 'মুছে ফেলুন' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deletingSalaryId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              {isBn ? 'মাসিক বেতনের রেকর্ড মুছে ফেলবেন?' : 'Delete Monthly Salary Record?'}
+            </h3>
+            <p className="text-xs text-slate-500">
+              {isBn
+                ? 'এটি মুছে ফেললে এই মাসের নিট বেতন হিসাব থেকে এটি বাদ যাবে।'
+                : 'This will remove the monthly base salary from your net calculation.'}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeletingSalaryId(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {isBn ? 'বাতিল' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await deleteMonthlySalary(deletingSalaryId);
+                  setDeletingSalaryId(null);
                 }}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
               >

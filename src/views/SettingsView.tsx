@@ -18,6 +18,7 @@ import {
   Mail,
   Trash2,
   RotateCcw,
+  Camera,
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { useAuth } from '../context/AuthContext';
@@ -223,6 +224,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [profileEmail, setProfileEmail] = useState(userProfile.email);
   const [profileSaved, setProfileSaved] = useState(false);
 
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      setStatusMsg({
+        type: 'error',
+        text: isBn ? 'দয়া করে একটি সঠিক ছবি ফাইল নির্বাচন করুন।' : 'Please select a valid image file.',
+      });
+      e.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      const dataUrl = evt.target?.result as string;
+      const img = new Image();
+      img.onload = () => {
+        const size = 240;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        // Square center-crop
+        const minSide = Math.min(img.width, img.height);
+        const sx = (img.width - minSide) / 2;
+        const sy = (img.height - minSide) / 2;
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, size, size);
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+
+        const compressed = canvas.toDataURL('image/jpeg', 0.85);
+        updateProfile({ avatar: compressed });
+        setStatusMsg({
+          type: 'success',
+          text: isBn
+            ? 'প্রোফাইল ছবি সফলভাবে যুক্ত হয়েছে! এখন থেকে সব পিডিএফ রিপোর্টেও দেখাবে।'
+            : 'Profile photo saved! It will appear next to your name in all exported PDFs.',
+        });
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleRemovePhoto = () => {
+    updateProfile({ avatar: undefined });
+    setStatusMsg({
+      type: 'success',
+      text: isBn ? 'প্রোফাইল ছবি সরানো হয়েছে।' : 'Profile photo removed.',
+    });
+  };
+
   const handleUpdateProfile = (e: React.FormEvent) => {
     e.preventDefault();
     updateProfile({
@@ -231,7 +289,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       email: profileEmail.trim() || userProfile.email || '',
     });
     setProfileSaved(true);
-    setStatusMsg({ type: 'success', text: 'Personal profile updated successfully!' });
+    setStatusMsg({
+      type: 'success',
+      text: isBn ? 'ব্যক্তিগত প্রোফাইল সফলভাবে আপডেট হয়েছে!' : 'Personal profile updated successfully!',
+    });
     setTimeout(() => setProfileSaved(false), 2500);
   };
 
@@ -339,23 +400,83 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* 1. Personal Profile Card */}
       <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-5">
-        <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-bold text-base shadow-sm">
-              MS
-            </div>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center gap-3.5">
+            <label
+              className="relative group cursor-pointer shrink-0"
+              title={isBn ? 'ছবি যুক্ত বা পরিবর্তন করুন' : 'Upload or change profile photo'}
+            >
+              {userProfile.avatar ? (
+                <img
+                  src={userProfile.avatar}
+                  alt={userProfile.name}
+                  className="w-14 h-14 rounded-2xl object-cover border-2 border-emerald-500 shadow-sm"
+                />
+              ) : (
+                <div className="w-14 h-14 rounded-2xl bg-emerald-600 text-white flex items-center justify-center font-bold text-lg shadow-sm">
+                  {(userProfile.name || 'U')
+                    .split(' ')
+                    .filter(Boolean)
+                    .slice(0, 2)
+                    .map((n) => n[0]?.toUpperCase())
+                    .join('') || 'MS'}
+                </div>
+              )}
+              <span className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-slate-900 dark:bg-emerald-500 text-white flex items-center justify-center shadow-md border-2 border-white dark:border-slate-900 group-hover:scale-110 transition">
+                <Camera className="w-3 h-3" />
+              </span>
+              <input
+                type="file"
+                accept="image/*"
+                onChange={handlePhotoUpload}
+                className="hidden"
+              />
+            </label>
+
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                 {isBn ? 'ব্যক্তিগত প্রোফাইল ও যোগাযোগ' : 'Personal Profile & Contact'}
               </h3>
               <p className="text-[11px] text-slate-500">
                 {isBn
-                  ? 'লেজার এন্ট্রি, ঋণ এবং বিবরণীর জন্য মূল ব্যবহারকারীর পরিচয়'
-                  : 'Primary user identity for ledger entries, borrowings, and statements'}
+                  ? 'লেজার এন্ট্রি, ঋণ এবং সকল পিডিএফ রিপোর্টের জন্য প্রোফাইল ও ছবি'
+                  : 'Primary user identity & photo shown on all exported PDF statements'}
               </p>
+
+              <div className="flex flex-wrap items-center gap-2 mt-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold cursor-pointer transition">
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>
+                    {userProfile.avatar
+                      ? isBn
+                        ? 'ছবি পরিবর্তন করুন'
+                        : 'Change Photo'
+                      : isBn
+                      ? 'ছবি যুক্ত করুন'
+                      : 'Add Photo'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handlePhotoUpload}
+                    className="hidden"
+                  />
+                </label>
+
+                {userProfile.avatar && (
+                  <button
+                    type="button"
+                    onClick={handleRemovePhoto}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>{isBn ? 'ছবি সরান' : 'Remove'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
-          <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+          <span className="self-start sm:self-center text-[11px] font-semibold px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
             {isBn ? 'সক্রিয় স্বত্বাধিকারী' : 'Active Owner'}
           </span>
         </div>

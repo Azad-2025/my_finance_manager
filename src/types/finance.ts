@@ -24,6 +24,8 @@ export type OfficeReimbursementStatus =
   | 'Partially Reimbursed'
   | 'Fully Reimbursed';
 
+export type OfficeFundSource = 'personal_cash' | 'office_cash';
+
 export interface Account {
   id: string;
   user_id?: string;
@@ -61,6 +63,7 @@ export interface Transaction {
   notes?: string;
   receipt_url?: string;
   // Office specific fields
+  office_fund_source?: OfficeFundSource;
   project_name?: string;
   reimbursement_status?: OfficeReimbursementStatus;
   reimbursed_amount?: number;
@@ -215,5 +218,16 @@ export interface SalaryAdvanceSummary {
   totalAdvanceReceived: number;
   totalSalaryAdjusted: number;
   outstandingAdvance: number;
+}
+
+export interface MonthlySalary {
+  id: string;
+  user_id?: string;
+  salary_month: string; // YYYY-MM e.g. "2026-11"
+  amount: number;
+  notes?: string;
+  created_at: string;
+  updated_at?: string;
+  sync_status?: 'synced' | 'pending' | 'failed';
 }
 

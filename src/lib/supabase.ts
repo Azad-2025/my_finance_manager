@@ -11,6 +11,7 @@ import {
   AccountTransfer,
   SalaryAdvance,
   SalaryAdjustment,
+  MonthlySalary,
 } from '../types/finance';
 
 // Storage keys
@@ -22,6 +23,7 @@ export interface UserProfile {
   name: string;
   phone: string;
   email: string;
+  avatar?: string;
 }
 
 export const DEFAULT_USER_PROFILE: UserProfile = {
@@ -199,6 +201,7 @@ export const DEFAULT_OFFICE_REIMBURSEMENTS: OfficeReimbursement[] = [];
 export const DEFAULT_TRANSFERS: AccountTransfer[] = [];
 export const DEFAULT_SALARY_ADVANCES: SalaryAdvance[] = [];
 export const DEFAULT_SALARY_ADJUSTMENTS: SalaryAdjustment[] = [];
+export const DEFAULT_MONTHLY_SALARIES: MonthlySalary[] = [];
 
 // Local store interface
 export interface FinanceDatabaseState {
@@ -213,6 +216,7 @@ export interface FinanceDatabaseState {
   transfers: AccountTransfer[];
   salary_advances?: SalaryAdvance[];
   salary_adjustments?: SalaryAdjustment[];
+  monthly_salaries?: MonthlySalary[];
 }
 
 export function loadLocalData(): FinanceDatabaseState {
@@ -225,6 +229,7 @@ export function loadLocalData(): FinanceDatabaseState {
       if (parsed.transactions && parsed.accounts) {
         if (!parsed.salary_advances) parsed.salary_advances = [];
         if (!parsed.salary_adjustments) parsed.salary_adjustments = [];
+        if (!parsed.monthly_salaries) parsed.monthly_salaries = [];
         return parsed;
       }
     }
@@ -245,6 +250,7 @@ export function loadLocalData(): FinanceDatabaseState {
     transfers: DEFAULT_TRANSFERS,
     salary_advances: DEFAULT_SALARY_ADVANCES,
     salary_adjustments: DEFAULT_SALARY_ADJUSTMENTS,
+    monthly_salaries: DEFAULT_MONTHLY_SALARIES,
   };
   saveLocalData(initial);
   return initial;
@@ -271,6 +277,7 @@ export function resetAllDataToClean(): FinanceDatabaseState {
     transfers: [],
     salary_advances: [],
     salary_adjustments: [],
+    monthly_salaries: [],
   };
   saveLocalData(clean);
   return clean;

@@ -15,6 +15,7 @@ import {
   SalaryAdvance,
   SalaryAdjustment,
   SalaryAdvanceSummary,
+  MonthlySalary,
 } from '../types/finance';
 import {
   getSupabase,
@@ -260,15 +261,19 @@ interface FinanceContextType {
   updateCategory: (cat: Category) => Promise<void>;
   deleteCategory: (id: string) => Promise<void>;
 
-  // Salary Advance operations
+  // Salary Advance & Monthly Salary operations
   salaryAdvances: SalaryAdvance[];
   salaryAdjustments: SalaryAdjustment[];
+  monthlySalaries: MonthlySalary[];
   salaryAdvanceSummary: SalaryAdvanceSummary;
   addSalaryAdvance: (data: Omit<SalaryAdvance, 'id' | 'created_at' | 'updated_at'>) => Promise<SalaryAdvance>;
   updateSalaryAdvance: (adv: SalaryAdvance) => Promise<void>;
   deleteSalaryAdvance: (id: string) => Promise<void>;
   recordSalaryAdjustment: (adj: Omit<SalaryAdjustment, 'id' | 'created_at'>) => Promise<SalaryAdjustment>;
   deleteSalaryAdjustment: (id: string) => Promise<void>;
+  addMonthlySalary: (data: Omit<MonthlySalary, 'id' | 'created_at' | 'updated_at'>) => Promise<MonthlySalary>;
+  updateMonthlySalary: (salary: MonthlySalary) => Promise<void>;
+  deleteMonthlySalary: (id: string) => Promise<void>;
 
   // Import / Export & Sync
   exportToPDF: (type?: 'all' | 'transactions' | 'personal' | 'office' | 'income' | 'borrowings' | 'lendings') => void;
@@ -301,6 +306,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [transfers, setTransfers] = useState<AccountTransfer[]>([]);
   const [salaryAdvances, setSalaryAdvances] = useState<SalaryAdvance[]>([]);
   const [salaryAdjustments, setSalaryAdjustments] = useState<SalaryAdjustment[]>([]);
+  const [monthlySalaries, setMonthlySalaries] = useState<MonthlySalary[]>([]);
 
   // Connectivity tracking
   useEffect(() => {
@@ -352,25 +358,27 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setTransfers(cached.transfers || []);
         setSalaryAdvances(cached.salary_advances || []);
         setSalaryAdjustments(cached.salary_adjustments || []);
+        setMonthlySalaries(cached.monthly_salaries || []);
         initialLoaded = true;
       }
     } catch (e) {
       console.debug('IndexedDB initial snapshot miss:', e);
     }
 
+    const localSnapshot = loadLocalData();
     if (!initialLoaded) {
-      const local = loadLocalData();
-      setAccounts(local.accounts || DEFAULT_ACCOUNTS);
-      setCategories(local.categories || DEFAULT_CATEGORIES);
-      setTransactions(local.transactions || []);
-      setBorrowings(local.borrowings || []);
-      setBorrowingRepayments(local.borrowing_repayments || []);
-      setLendings(local.lendings || []);
-      setLendingCollections(local.lending_collections || []);
-      setOfficeReimbursements(local.office_reimbursements || []);
-      setTransfers(local.transfers || []);
-      setSalaryAdvances(local.salary_advances || []);
-      setSalaryAdjustments(local.salary_adjustments || []);
+      setAccounts(localSnapshot.accounts || DEFAULT_ACCOUNTS);
+      setCategories(localSnapshot.categories || DEFAULT_CATEGORIES);
+      setTransactions(localSnapshot.transactions || []);
+      setBorrowings(localSnapshot.borrowings || []);
+      setBorrowingRepayments(localSnapshot.borrowing_repayments || []);
+      setLendings(localSnapshot.lendings || []);
+      setLendingCollections(localSnapshot.lending_collections || []);
+      setOfficeReimbursements(localSnapshot.office_reimbursements || []);
+      setTransfers(localSnapshot.transfers || []);
+      setSalaryAdvances(localSnapshot.salary_advances || []);
+      setSalaryAdjustments(localSnapshot.salary_adjustments || []);
+      setMonthlySalaries(localSnapshot.monthly_salaries || []);
     }
 
     await refreshPendingCount();
@@ -403,7 +411,17 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         if (accData && accData.length > 0) setAccounts(accData);
         if (catData && catData.length > 0) setCategories(catData);
-        if (txData) setTransactions(txData);
+        if (txData) {
+          // Preserve client-side office_fund_source tag across Supabase sync
+          const localTxMap = new Map((localSnapshot.transactions || []).map((t) => [t.id, t]));
+          const mergedTx = txData.map((t: Transaction) => {
+            const localMatch = localTxMap.get(t.id);
+            return localMatch?.office_fund_source
+              ? { ...t, office_fund_source: localMatch.office_fund_source }
+              : t;
+          });
+          setTransactions(mergedTx);
+        }
         if (borData) setBorrowings(borData);
         if (borRepData) setBorrowingRepayments(borRepData);
         if (lenData) setLendings(lenData);
@@ -437,6 +455,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         transfers,
         salary_advances: salaryAdvances,
         salary_adjustments: salaryAdjustments,
+        monthly_salaries: monthlySalaries,
       };
 
       saveLocalData(stateToPersist);
@@ -454,6 +473,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     transfers,
     salaryAdvances,
     salaryAdjustments,
+    monthlySalaries,
     loading,
   ]);
 
@@ -539,7 +559,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     let totalIncome = 0;
     let totalPersonalExpenses = 0;
     let totalOfficeExpenses = 0;
+    let ownOfficeExpenses = 0;
     let officeReimbursedAmount = 0;
+    let ownOfficeReimbursedAmount = 0;
     let todayExpenses = 0;
     let todayIncome = 0;
     let weekExpenses = 0;
@@ -561,13 +583,17 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       } else if (tx.type === 'office_expense') {
         totalOfficeExpenses += Number(tx.amount);
         officeReimbursedAmount += Number(tx.reimbursed_amount || 0);
+        if (tx.office_fund_source !== 'office_cash') {
+          ownOfficeExpenses += Number(tx.amount);
+          ownOfficeReimbursedAmount += Number(tx.reimbursed_amount || 0);
+        }
         if (isToday) todayExpenses += Number(tx.amount);
         if (isWeek) weekExpenses += Number(tx.amount);
         if (isMonth) monthExpenses += Number(tx.amount);
       }
     });
 
-    const pendingOfficeReimbursement = Math.max(0, totalOfficeExpenses - officeReimbursedAmount);
+    const pendingOfficeReimbursement = Math.max(0, ownOfficeExpenses - ownOfficeReimbursedAmount);
 
     let totalBorrowed = 0;
     let totalBorrowedRepaid = 0;
@@ -1673,6 +1699,86 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   // =========================================================================
+  // MONTHLY SALARY OPERATIONS
+  // =========================================================================
+  const addMonthlySalary = async (
+    data: Omit<MonthlySalary, 'id' | 'created_at' | 'updated_at'>
+  ): Promise<MonthlySalary> => {
+    const id = generateUUID();
+    const nowStr = new Date().toISOString();
+    const newSalary: MonthlySalary = {
+      ...data,
+      id,
+      amount: Number(data.amount),
+      created_at: nowStr,
+      updated_at: nowStr,
+      sync_status: 'synced',
+    };
+    setMonthlySalaries((prev) => [newSalary, ...prev]);
+
+    const supabase = getSupabase();
+    if (navigator.onLine && supabase && user) {
+      try {
+        await supabase.from('monthly_salaries').insert({
+          id: newSalary.id,
+          user_id: user.id,
+          salary_month: newSalary.salary_month,
+          amount: newSalary.amount,
+          notes: newSalary.notes,
+          created_at: newSalary.created_at,
+          updated_at: newSalary.updated_at,
+        });
+      } catch (err) {
+        console.debug('Supabase monthly_salaries insert fallback to local:', err);
+      }
+    }
+
+    return newSalary;
+  };
+
+  const updateMonthlySalary = async (salary: MonthlySalary): Promise<void> => {
+    const nowStr = new Date().toISOString();
+    const updated: MonthlySalary = {
+      ...salary,
+      amount: Number(salary.amount),
+      updated_at: nowStr,
+    };
+    setMonthlySalaries((prev) =>
+      prev.map((item) => (item.id === salary.id ? updated : item))
+    );
+
+    const supabase = getSupabase();
+    if (navigator.onLine && supabase && user && isValidUUID(salary.id)) {
+      try {
+        await supabase
+          .from('monthly_salaries')
+          .update({
+            salary_month: updated.salary_month,
+            amount: updated.amount,
+            notes: updated.notes,
+            updated_at: nowStr,
+          })
+          .eq('id', salary.id);
+      } catch (err) {
+        console.debug('Supabase monthly_salaries update fallback to local:', err);
+      }
+    }
+  };
+
+  const deleteMonthlySalary = async (id: string): Promise<void> => {
+    setMonthlySalaries((prev) => prev.filter((item) => item.id !== id));
+
+    const supabase = getSupabase();
+    if (navigator.onLine && supabase && user && isValidUUID(id)) {
+      try {
+        await supabase.from('monthly_salaries').delete().eq('id', id);
+      } catch (err) {
+        console.debug('Supabase monthly_salaries delete fallback to local:', err);
+      }
+    }
+  };
+
+  // =========================================================================
   // EXPORT & IMPORT UTILITIES (PDF ONLY - NO CSV)
   // =========================================================================
   const exportToPDF = (
@@ -1686,13 +1792,19 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (type === 'office') {
       const office = transactions.filter((t) => t.type === 'office_expense');
+      const ownOffice = office.filter((t) => t.office_fund_source !== 'office_cash');
+      const officeCash = office.filter((t) => t.office_fund_source === 'office_cash');
       const totalExpense = office.reduce((s, t) => s + Number(t.amount || 0), 0);
-      const totalReimbursed = office.reduce((s, t) => s + Number(t.reimbursed_amount || 0), 0);
+      const ownTotal = ownOffice.reduce((s, t) => s + Number(t.amount || 0), 0);
+      const officeCashTotal = officeCash.reduce((s, t) => s + Number(t.amount || 0), 0);
+      const ownReimbursed = ownOffice.reduce((s, t) => s + Number(t.reimbursed_amount || 0), 0);
       exportOfficeExpensesToPDF(office, {
         periodTitle: 'All Time',
         totalExpense,
-        totalReimbursed,
-        pendingReimbursement: Math.max(0, totalExpense - totalReimbursed),
+        totalReimbursed: ownReimbursed,
+        pendingReimbursement: Math.max(0, ownTotal - ownReimbursed),
+        ownMoneyTotal: ownTotal,
+        officeCashTotal,
       });
       return;
     }
@@ -1755,6 +1867,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       transfers,
       salary_advances: salaryAdvances,
       salary_adjustments: salaryAdjustments,
+      monthly_salaries: monthlySalaries,
     };
     return JSON.stringify(backup, null, 2);
   };
@@ -1843,6 +1956,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
       }
 
+      if (data.monthly_salaries && Array.isArray(data.monthly_salaries)) {
+        setMonthlySalaries((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const newOnes = data.monthly_salaries!.filter((m) => m && m.id && !existingIds.has(m.id));
+          return [...newOnes, ...prev];
+        });
+      }
+
       if (data.accounts && Array.isArray(data.accounts)) {
         setAccounts((prev) => {
           const existingNames = new Set(prev.map((a) => a.name.toLowerCase()));
@@ -1922,6 +2043,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setTransfers([]);
     setSalaryAdvances([]);
     setSalaryAdjustments([]);
+    setMonthlySalaries([]);
     setAccounts(DEFAULT_ACCOUNTS);
     resetAllDataToClean();
   };
@@ -1946,12 +2068,16 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         syncError,
         salaryAdvances,
         salaryAdjustments,
+        monthlySalaries,
         salaryAdvanceSummary,
         addSalaryAdvance,
         updateSalaryAdvance,
         deleteSalaryAdvance,
         recordSalaryAdjustment,
         deleteSalaryAdjustment,
+        addMonthlySalary,
+        updateMonthlySalary,
+        deleteMonthlySalary,
         addTransaction,
         updateTransaction,
         deleteTransaction,

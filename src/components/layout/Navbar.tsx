@@ -72,7 +72,15 @@ export const Navbar: React.FC<NavbarProps> = ({
           className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 transition"
           title={`Profile: ${userProfile.name} (${userProfile.phone})`}
         >
-          <UserIcon className="w-3.5 h-3.5 text-emerald-500" />
+          {userProfile.avatar ? (
+            <img
+              src={userProfile.avatar}
+              alt={userProfile.name}
+              className="w-5 h-5 rounded-full object-cover border border-emerald-500/60 shrink-0"
+            />
+          ) : (
+            <UserIcon className="w-3.5 h-3.5 text-emerald-500" />
+          )}
           <span className="hidden md:inline max-w-[150px] truncate">
             {userProfile.name}
           </span>

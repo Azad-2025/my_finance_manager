@@ -80,14 +80,23 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentView, onSelectView }) =
           <BrandLogo size="md" />
         </div>
 
-        <div className="px-1 flex items-center justify-between">
-          <div className="min-w-0">
-            <h1 className="text-xs font-bold text-slate-900 dark:text-white leading-tight truncate">
-              {userProfile.name}
-            </h1>
-            <span className="text-[11px] text-slate-500 font-mono block truncate">{userProfile.phone}</span>
+        <div className="px-1 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            {userProfile.avatar && (
+              <img
+                src={userProfile.avatar}
+                alt={userProfile.name}
+                className="w-8 h-8 rounded-full object-cover border border-emerald-500/60 shrink-0"
+              />
+            )}
+            <div className="min-w-0">
+              <h1 className="text-xs font-bold text-slate-900 dark:text-white leading-tight truncate">
+                {userProfile.name}
+              </h1>
+              <span className="text-[11px] text-slate-500 font-mono block truncate">{userProfile.phone}</span>
+            </div>
           </div>
-          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400 shrink-0">
             {t('owner')}
           </span>
         </div>
