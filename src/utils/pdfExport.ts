@@ -823,6 +823,10 @@ export interface SalaryAdvancePDFOptions {
   netRemainingSalary?: number;
   monthlySalaries?: MonthlySalary[];
   ownOfficeExpenses?: Transaction[];
+  ownOfficeSpentTotal?: number;
+  ownOfficeReimbursedTotal?: number;
+  officeCashTotal?: number;
+  officeCashExpenses?: Transaction[];
 }
 
 export async function exportSalaryAdvanceStatementToPDF(
@@ -921,35 +925,81 @@ export async function exportSalaryAdvanceStatementToPDF(
 
     // Section 3: Own-Money Office Expenses
     const ownExpList = options.ownOfficeExpenses || [];
-    builder.drawSectionTitle('3. Own-Money Office Expenses Added to Salary (নিজের টাকায় অফিস খরচ)');
+    builder.drawSectionTitle('3. Own-Money Office Expenses (নিজের টাকায় অফিস খরচ)');
     const expRows = ownExpList.map((tx, idx) => {
-      const pending = Math.max(0, Number(tx.amount || 0) - Number(tx.reimbursed_amount || 0));
+      const amt = Number(tx.amount || 0);
+      const reimb = Number(tx.reimbursed_amount || 0);
+      const pending = Math.max(0, amt - reimb);
+      const statusTxt =
+        pending === 0
+          ? 'পরিশোধিত (Paid)'
+          : reimb > 0
+          ? `বকেয়া ${formatCurrency(pending)}`
+          : 'বকেয়া (Pending)';
       return [
         (idx + 1).toString(),
         formatDate(tx.date),
         tx.description || '-',
         tx.category || 'Office',
-        tx.payment_method || '-',
+        statusTxt,
+        formatCurrency(amt),
         formatCurrency(pending),
       ];
     });
     if (expRows.length === 0) {
-      expRows.push(['-', '-', 'No unpaid own-money office expenses for this period', '-', '-', formatCurrency(0)]);
+      expRows.push(['-', '-', 'No own-money office expenses for this period', '-', '-', formatCurrency(0), formatCurrency(0)]);
     }
+    const spentOwnTotal =
+      options.ownOfficeSpentTotal ??
+      ownExpList.reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
     builder.drawTable({
       columns: [
         { header: '#', widthMm: 8, align: 'center' },
-        { header: 'Date', widthMm: 24 },
+        { header: 'Date', widthMm: 22 },
         { header: 'Description', widthMm: 'auto' },
-        { header: 'Category', widthMm: 28 },
-        { header: 'Paid Via', widthMm: 22 },
-        { header: 'Payable Amt', widthMm: 28, align: 'right', bold: true, color: '#d97706' },
+        { header: 'Category', widthMm: 24 },
+        { header: 'Status', widthMm: 26, align: 'center' },
+        { header: 'Spent', widthMm: 22, align: 'right' },
+        { header: 'Unpaid Amt', widthMm: 24, align: 'right', bold: true, color: '#d97706' },
       ],
       rows: expRows,
-      footerRow: ['', '', 'Total Own-Money Office Expenses Added', '', '', formatCurrency(ownExpense)],
+      footerRow: ['', '', 'Total Own-Money Office Expenses', '', '', formatCurrency(spentOwnTotal), formatCurrency(ownExpense)],
       headerBg: '#b45309',
       footerTextColor: '#b45309',
     });
+
+    if (options.officeCashExpenses && options.officeCashExpenses.length > 0) {
+      builder.drawSectionTitle('3b. Office-Cash Expenses (অফিসের টাকায় খরচ · বেতনে যোগ হবে না)');
+      const ocRows = options.officeCashExpenses.map((tx, idx) => [
+        (idx + 1).toString(),
+        formatDate(tx.date),
+        tx.description || '-',
+        tx.category || 'Office',
+        tx.payment_method || 'Office Cash',
+        formatCurrency(tx.amount),
+      ]);
+      builder.drawTable({
+        columns: [
+          { header: '#', widthMm: 8, align: 'center' },
+          { header: 'Date', widthMm: 24 },
+          { header: 'Description', widthMm: 'auto' },
+          { header: 'Category', widthMm: 28 },
+          { header: 'Paid Via', widthMm: 24 },
+          { header: 'Amount', widthMm: 26, align: 'right', bold: true, color: '#0284c7' },
+        ],
+        rows: ocRows,
+        footerRow: [
+          '',
+          '',
+          'Total Office-Cash Costing (Excluded from Salary)',
+          '',
+          '',
+          formatCurrency(options.officeCashTotal ?? 0),
+        ],
+        headerBg: '#0369a1',
+        footerTextColor: '#0369a1',
+      });
+    }
 
     // Section 4: Salary Advances Taken
     builder.drawSectionTitle('4. Salary Advances Received from Office (গৃহীত অগ্রিম বেতন)');

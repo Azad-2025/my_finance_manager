@@ -35,12 +35,12 @@ interface OfficeExpensesViewProps {
   onOpenReimbursementModal: (tx: Transaction) => void;
 }
 
-type PeriodFilterType = 'all' | 'today' | 'week' | 'month';
+type PeriodFilterType = 'month' | 'last_month' | 'specific_month' | 'today' | 'week' | 'all';
 type FundFilterType = 'all' | 'personal_cash' | 'office_cash';
 type MainTabType = 'office_expenses' | 'salary';
 
 /**
- * Calculates start of day, start of week (Monday), and start of month in Asia/Dhaka (UTC+6)
+ * Calculates today, currentMonth, lastMonth, start of week (Monday), and start of month in Asia/Dhaka (UTC+6)
  */
 function getDhakaDateBoundaries() {
   const now = new Date();
@@ -49,7 +49,7 @@ function getDhakaDateBoundaries() {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).format(now); // e.g. "2026-11-11"
+  }).format(now); // e.g. "2026-12-04"
 
   const [yearStr, monthStr, dayStr] = dhakaDateStr.split('-');
   const year = parseInt(yearStr, 10);
@@ -59,6 +59,9 @@ function getDhakaDateBoundaries() {
   const today = dhakaDateStr;
   const currentMonth = `${yearStr}-${monthStr}`;
   const startOfMonth = `${yearStr}-${monthStr}-01`;
+
+  const lastMonthDate = new Date(year, month - 1, 1);
+  const lastMonth = `${lastMonthDate.getFullYear()}-${String(lastMonthDate.getMonth() + 1).padStart(2, '0')}`;
 
   const dhakaDate = new Date(year, month, day);
   const dayOfWeek = dhakaDate.getDay();
@@ -72,7 +75,7 @@ function getDhakaDateBoundaries() {
     day: '2-digit',
   }).format(mondayDate);
 
-  return { today, currentMonth, startOfWeek, startOfMonth };
+  return { today, currentMonth, lastMonth, startOfWeek, startOfMonth };
 }
 
 function formatMonthLabel(ym: string, isBn: boolean): string {
@@ -111,13 +114,14 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
   const { language } = useLanguage();
   const isBn = language === 'bn';
 
-  const { currentMonth } = useMemo(() => getDhakaDateBoundaries(), []);
+  const { currentMonth, lastMonth } = useMemo(() => getDhakaDateBoundaries(), []);
 
   // Navigation Tab: Office Expenses vs Salary (বেতন)
   const [activeTab, setActiveTab] = useState<MainTabType>('office_expenses');
 
-  // Office Expenses Filters
-  const [periodFilter, setPeriodFilter] = useState<PeriodFilterType>('all');
+  // Office Expenses Filters (defaulting to current month so only current month entries show)
+  const [periodFilter, setPeriodFilter] = useState<PeriodFilterType>('month');
+  const [specificOfficeMonth, setSpecificOfficeMonth] = useState<string>(currentMonth);
   const [fundFilter, setFundFilter] = useState<FundFilterType>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [projectFilter, setProjectFilter] = useState<string>('all');
@@ -161,7 +165,21 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
     return Array.from(set);
   }, [officeExpenses]);
 
-  // Lifetime Totals Split: Own Money vs Office Cash
+  // Period-filtered office expenses (KPI cards reflect the selected timeline)
+  const periodOfficeExpenses = useMemo(() => {
+    const { today, startOfWeek, currentMonth: curMonth, lastMonth: prevMonth } = getDhakaDateBoundaries();
+
+    return officeExpenses.filter((t) => {
+      if (periodFilter === 'today') return t.date === today;
+      if (periodFilter === 'week') return t.date >= startOfWeek && t.date <= today;
+      if (periodFilter === 'month') return t.date.startsWith(curMonth);
+      if (periodFilter === 'last_month') return t.date.startsWith(prevMonth);
+      if (periodFilter === 'specific_month') return specificOfficeMonth ? t.date.startsWith(specificOfficeMonth) : true;
+      return true;
+    });
+  }, [officeExpenses, periodFilter, specificOfficeMonth]);
+
+  // Period Totals Split: Own Money vs Office Cash
   const {
     totalExpense,
     ownMoneyTotal,
@@ -178,7 +196,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
     let ownCount = 0;
     let officeCount = 0;
 
-    officeExpenses.forEach((t) => {
+    periodOfficeExpenses.forEach((t) => {
       const amt = Number(t.amount || 0);
       total += amt;
       if (t.office_fund_source === 'office_cash') {
@@ -200,17 +218,11 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
       ownMoneyCount: ownCount,
       officeCashCount: officeCount,
     };
-  }, [officeExpenses]);
+  }, [periodOfficeExpenses]);
 
   // Filtered List based on Period, Fund Source, Status, and Project
   const filteredList = useMemo(() => {
-    const { today, startOfWeek, startOfMonth } = getDhakaDateBoundaries();
-
-    return officeExpenses.filter((t) => {
-      if (periodFilter === 'today' && t.date !== today) return false;
-      if (periodFilter === 'week' && (t.date < startOfWeek || t.date > today)) return false;
-      if (periodFilter === 'month' && (t.date < startOfMonth || t.date > today)) return false;
-
+    return periodOfficeExpenses.filter((t) => {
       const source = t.office_fund_source || 'personal_cash';
       if (fundFilter !== 'all' && source !== fundFilter) return false;
 
@@ -219,7 +231,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
 
       return true;
     });
-  }, [officeExpenses, periodFilter, fundFilter, statusFilter, projectFilter]);
+  }, [periodOfficeExpenses, fundFilter, statusFilter, projectFilter]);
 
   const filteredPeriodTotal = useMemo(() => {
     return filteredList.reduce((acc, t) => acc + Number(t.amount || 0), 0);
@@ -230,7 +242,9 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
     let periodTitle = 'All Time';
     if (periodFilter === 'today') periodTitle = 'Today';
     else if (periodFilter === 'week') periodTitle = 'This Week (Mon-Sun)';
-    else if (periodFilter === 'month') periodTitle = 'This Month';
+    else if (periodFilter === 'month') periodTitle = `This Month (${formatMonthLabel(currentMonth, false)})`;
+    else if (periodFilter === 'last_month') periodTitle = `Last Month (${formatMonthLabel(lastMonth, false)})`;
+    else if (periodFilter === 'specific_month') periodTitle = formatMonthLabel(specificOfficeMonth, false);
 
     const filtOwn = filteredList
       .filter((t) => t.office_fund_source !== 'office_cash')
@@ -253,64 +267,107 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
   };
 
   // =========================================================================
-  // SALARY TAB RECONCILIATION LOGIC (বেতন হিসাব)
+  // SALARY TAB RECONCILIATION LOGIC (বেতন ও মাসিক কস্টিং হিসাব)
   // =========================================================================
   const availableSalaryMonths = useMemo(() => {
-    const set = new Set<string>([currentMonth]);
+    const set = new Set<string>([currentMonth, lastMonth]);
     monthlySalaries.forEach((m) => {
       if (m.salary_month) set.add(m.salary_month);
     });
     salaryAdvances.forEach((a) => {
       if (a.date && a.date.length >= 7) set.add(a.date.slice(0, 7));
     });
-    officeExpenses.forEach((t) => {
-      if (t.office_fund_source !== 'office_cash' && t.date && t.date.length >= 7) {
+    transactions.forEach((t) => {
+      if (t.date && t.date.length >= 7) {
         set.add(t.date.slice(0, 7));
       }
     });
     return Array.from(set).sort((a, b) => b.localeCompare(a));
-  }, [currentMonth, monthlySalaries, salaryAdvances, officeExpenses]);
+  }, [currentMonth, lastMonth, monthlySalaries, salaryAdvances, transactions]);
 
-  // Records filtered by selectedSalaryMonth
+  // Records filtered strictly by selectedSalaryMonth
   const periodMonthlySalaries = useMemo(() => {
     if (selectedSalaryMonth === 'all') return monthlySalaries;
     return monthlySalaries.filter((m) => m.salary_month === selectedSalaryMonth);
   }, [monthlySalaries, selectedSalaryMonth]);
 
+  // All own-money office expenses in the selected month (shows full monthly costing, paid + pending)
   const periodOwnOfficeExpenses = useMemo(() => {
     return officeExpenses.filter((t) => {
       if (t.office_fund_source === 'office_cash') return false;
-      const pending = Math.max(0, Number(t.amount || 0) - Number(t.reimbursed_amount || 0));
-      if (pending <= 0) return false;
       if (selectedSalaryMonth === 'all') return true;
       return t.date.startsWith(selectedSalaryMonth);
     });
   }, [officeExpenses, selectedSalaryMonth]);
+
+  // All office-cash expenses in the selected month (for full monthly costing visibility)
+  const periodOfficeCashExpenses = useMemo(() => {
+    return officeExpenses.filter((t) => {
+      if (t.office_fund_source !== 'office_cash') return false;
+      if (selectedSalaryMonth === 'all') return true;
+      return t.date.startsWith(selectedSalaryMonth);
+    });
+  }, [officeExpenses, selectedSalaryMonth]);
+
+  // Personal expenses in the selected month (for complete monthly spending overview)
+  const periodPersonalExpenseTotal = useMemo(() => {
+    return transactions
+      .filter((t) => {
+        if (t.type !== 'personal_expense') return false;
+        if (selectedSalaryMonth === 'all') return true;
+        return t.date.startsWith(selectedSalaryMonth);
+      })
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+  }, [transactions, selectedSalaryMonth]);
 
   const periodSalaryAdvances = useMemo(() => {
     if (selectedSalaryMonth === 'all') return salaryAdvances;
     return salaryAdvances.filter((a) => a.date.startsWith(selectedSalaryMonth));
   }, [salaryAdvances, selectedSalaryMonth]);
 
-  // Exact 5-step Salary Formula
+  // Exact 5-step Salary Formula + Monthly Costing Totals
   const salaryCalculation = useMemo(() => {
     const baseSalary = periodMonthlySalaries.reduce((sum, s) => sum + Number(s.amount || 0), 0);
-    const ownOfficeExpenseTotal = periodOwnOfficeExpenses.reduce(
-      (sum, t) => sum + Math.max(0, Number(t.amount || 0) - Number(t.reimbursed_amount || 0)),
-      0
-    );
+
+    let ownOfficeSpentTotal = 0;
+    let ownOfficeReimbursedTotal = 0;
+    let ownOfficeExpenseTotal = 0;
+
+    periodOwnOfficeExpenses.forEach((t) => {
+      const amt = Number(t.amount || 0);
+      const reimb = Number(t.reimbursed_amount || 0);
+      ownOfficeSpentTotal += amt;
+      ownOfficeReimbursedTotal += reimb;
+      ownOfficeExpenseTotal += Math.max(0, amt - reimb);
+    });
+
+    const officeCashTotal = periodOfficeCashExpenses.reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const totalOfficeCosting = ownOfficeSpentTotal + officeCashTotal;
     const grossPayable = baseSalary + ownOfficeExpenseTotal;
     const totalAdvances = periodSalaryAdvances.reduce((sum, a) => sum + Number(a.amount || 0), 0);
+    const totalPaidOrReceived = totalAdvances + ownOfficeReimbursedTotal;
     const netRemaining = grossPayable - totalAdvances;
 
     return {
       baseSalary,
+      ownOfficeSpentTotal,
+      ownOfficeReimbursedTotal,
       ownOfficeExpenseTotal,
+      officeCashTotal,
+      totalOfficeCosting,
+      personalExpenseTotal: periodPersonalExpenseTotal,
       grossPayable,
       totalAdvances,
+      totalPaidOrReceived,
       netRemaining,
     };
-  }, [periodMonthlySalaries, periodOwnOfficeExpenses, periodSalaryAdvances]);
+  }, [
+    periodMonthlySalaries,
+    periodOwnOfficeExpenses,
+    periodOfficeCashExpenses,
+    periodPersonalExpenseTotal,
+    periodSalaryAdvances,
+  ]);
 
   // Handler for Unified Salary Statement PDF Export
   const handleExportSalaryPDF = () => {
@@ -319,6 +376,9 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
       monthLabel,
       baseSalary: salaryCalculation.baseSalary,
       ownOfficeExpenseTotal: salaryCalculation.ownOfficeExpenseTotal,
+      ownOfficeSpentTotal: salaryCalculation.ownOfficeSpentTotal,
+      ownOfficeReimbursedTotal: salaryCalculation.ownOfficeReimbursedTotal,
+      officeCashTotal: salaryCalculation.officeCashTotal,
       grossSalaryPayable: salaryCalculation.grossPayable,
       totalAdvanceReceived: salaryCalculation.totalAdvances,
       totalSalaryAdjusted: salaryAdjustments.reduce((s, a) => s + Number(a.amount || 0), 0),
@@ -326,6 +386,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
       netRemainingSalary: salaryCalculation.netRemaining,
       monthlySalaries: periodMonthlySalaries,
       ownOfficeExpenses: periodOwnOfficeExpenses,
+      officeCashExpenses: periodOfficeCashExpenses,
     });
   };
 
@@ -523,17 +584,17 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
             </div>
           </div>
 
-          {/* 4 Summary KPI Cards */}
+          {/* 4 Summary KPI Cards (Strictly reflects selected timeline) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
               <span className="text-[11px] font-semibold text-slate-500">
-                {isBn ? 'মোট অফিস খরচ (সকল)' : 'Total Office Expenses'}
+                {isBn ? 'মোট অফিস খরচ' : 'Total Office Expenses'}
               </span>
               <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
                 {formatBDT(totalExpense)}
               </div>
               <span className="text-[10px] text-slate-400">
-                {isBn ? `${officeExpenses.length}টি মোট ভাউচার রসিদ` : `${officeExpenses.length} total office entries`}
+                {isBn ? `${periodOfficeExpenses.length}টি ভাউচার রসিদ` : `${periodOfficeExpenses.length} office entries`}
               </span>
             </div>
 
@@ -621,10 +682,12 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                 </span>
                 {(
                   [
-                    { key: 'all', labelEn: 'All Time', labelBn: 'সব সময়' },
+                    { key: 'month', labelEn: 'This Month', labelBn: 'চলতি মাস' },
+                    { key: 'last_month', labelEn: 'Last Month', labelBn: 'গত মাস' },
+                    { key: 'specific_month', labelEn: 'Specific Month', labelBn: 'নির্দিষ্ট মাস' },
                     { key: 'today', labelEn: 'Today', labelBn: 'আজকে' },
                     { key: 'week', labelEn: 'This Week', labelBn: 'এই সপ্তাহ' },
-                    { key: 'month', labelEn: 'This Month', labelBn: 'এই মাস' },
+                    { key: 'all', labelEn: 'All Time', labelBn: 'সব সময়' },
                   ] as const
                 ).map((tab) => (
                   <button
@@ -640,6 +703,15 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                     {isBn ? tab.labelBn : tab.labelEn}
                   </button>
                 ))}
+
+                {periodFilter === 'specific_month' && (
+                  <input
+                    type="month"
+                    value={specificOfficeMonth}
+                    onChange={(e) => setSpecificOfficeMonth(e.target.value || currentMonth)}
+                    className="px-2.5 py-1 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+                  />
+                )}
               </div>
 
               {/* Status and Project Dropdown Filters */}
@@ -896,27 +968,78 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
             </div>
           </div>
 
-          {/* Month Filter Selector */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-            <div className="flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-emerald-500" />
-              <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                {isBn ? 'বেতনের মাস নির্বাচন করুন:' : 'Select Salary Month:'}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={selectedSalaryMonth}
-                onChange={(e) => setSelectedSalaryMonth(e.target.value)}
-                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
-              >
-                {availableSalaryMonths.map((m) => (
-                  <option key={m} value={m}>
-                    {formatMonthLabel(m, isBn)} ({m})
-                  </option>
-                ))}
-                <option value="all">{isBn ? 'সকল মাস (সর্বমোট হিসাব)' : 'All Months (Combined)'}</option>
-              </select>
+          {/* Month Filter Selector: Current Month, Last Month, Specific Month & All Months */}
+          <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-300 mr-1 flex items-center gap-1.5">
+                  <Calendar className="w-4 h-4 text-emerald-500" />
+                  <span>{isBn ? 'মাস নির্বাচন:' : 'Select Month:'}</span>
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedSalaryMonth(currentMonth)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition active:scale-95 ${
+                    selectedSalaryMonth === currentMonth
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {isBn ? 'চলতি মাস' : 'This Month'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedSalaryMonth(lastMonth)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition active:scale-95 ${
+                    selectedSalaryMonth === lastMonth
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {isBn ? 'গত মাস' : 'Last Month'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedSalaryMonth('all')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition active:scale-95 ${
+                    selectedSalaryMonth === 'all'
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {isBn ? 'সকল মাস' : 'All Months'}
+                </button>
+              </div>
+
+              {/* Specific Month Picker (any custom YYYY-MM or recorded month dropdown) */}
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="text-[11px] font-semibold text-slate-500">
+                  {isBn ? 'নির্দিষ্ট মাস:' : 'Specific Month:'}
+                </label>
+                <input
+                  type="month"
+                  value={selectedSalaryMonth === 'all' ? currentMonth : selectedSalaryMonth}
+                  onChange={(e) => {
+                    if (e.target.value) setSelectedSalaryMonth(e.target.value);
+                  }}
+                  className="px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/40 dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+                />
+                <select
+                  value={selectedSalaryMonth}
+                  onChange={(e) => setSelectedSalaryMonth(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-slate-700 dark:text-slate-300 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+                >
+                  {availableSalaryMonths.map((m) => (
+                    <option key={m} value={m}>
+                      {formatMonthLabel(m, isBn)}
+                    </option>
+                  ))}
+                  <option value="all">{isBn ? 'সকল মাস (সর্বমোট)' : 'All Months (Combined)'}</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -933,13 +1056,13 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   </h3>
                   <p className="text-[11px] text-slate-400">
                     {isBn
-                      ? 'মূল বেতন + নিজের টাকায় অফিস খরচ − অগ্রিম গ্রহণ = অবশিষ্ট প্রাপ্য'
-                      : 'Base Salary + Own-Money Office Expense − Advances = Net Payable'}
+                      ? 'মূল বেতন + নিজের টাকায় বকেয়া অফিস খরচ − অগ্রিম গ্রহণ = অবশিষ্ট প্রাপ্য'
+                      : 'Base Salary + Unpaid Own-Money Office Expense − Advances = Net Payable'}
                   </p>
                 </div>
               </div>
               <span className="self-start sm:self-center text-xs font-mono font-bold px-3 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                {selectedSalaryMonth === 'all' ? (isBn ? 'সর্বমোট' : 'All Time') : selectedSalaryMonth}
+                {selectedSalaryMonth === 'all' ? (isBn ? 'সর্বমোট' : 'All Time') : formatMonthLabel(selectedSalaryMonth, isBn)}
               </span>
             </div>
 
@@ -979,7 +1102,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   {formatBDT(salaryCalculation.grossPayable)}
                 </div>
                 <span className="text-[10px] text-slate-400">
-                  {isBn ? 'বেতন + নিজের খরচ' : 'Salary + Own Exp'}
+                  {isBn ? 'বেতন + বকেয়া খরচ' : 'Salary + Unpaid Exp'}
                 </span>
               </div>
 
@@ -1024,6 +1147,75 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   {isBn ? 'চূড়ান্ত প্রাপ্য হিসাব' : 'Final balance due'}
                 </span>
               </div>
+            </div>
+          </div>
+
+          {/* Monthly Costing, Paid & Receivable Snapshot */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                {isBn ? 'ঐ মাসের মোট অফিস কস্টিং' : 'Monthly Office Costing'}
+              </span>
+              <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
+                {formatBDT(salaryCalculation.totalOfficeCosting)}
+              </div>
+              <span className="text-[10px] text-slate-400 block mt-0.5">
+                {isBn
+                  ? `নিজের: ${formatBDT(salaryCalculation.ownOfficeSpentTotal)} · অফিস: ${formatBDT(salaryCalculation.officeCashTotal)}`
+                  : `Own: ${formatBDT(salaryCalculation.ownOfficeSpentTotal)} · Office: ${formatBDT(salaryCalculation.officeCashTotal)}`}
+              </span>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                {isBn ? 'ঐ মাসে নিজের মোট খরচ' : 'Own Spending This Month'}
+              </span>
+              <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 mt-1">
+                {formatBDT(salaryCalculation.ownOfficeSpentTotal + salaryCalculation.personalExpenseTotal)}
+              </div>
+              <span className="text-[10px] text-slate-400 block mt-0.5">
+                {isBn
+                  ? `অফিস: ${formatBDT(salaryCalculation.ownOfficeSpentTotal)} · ব্যক্তিগত: ${formatBDT(salaryCalculation.personalExpenseTotal)}`
+                  : `Office: ${formatBDT(salaryCalculation.ownOfficeSpentTotal)} · Personal: ${formatBDT(salaryCalculation.personalExpenseTotal)}`}
+              </span>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                {isBn ? 'অফিস থেকে দিয়েছে (পরিশোধিত)' : 'Total Received from Office'}
+              </span>
+              <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-rose-600 dark:text-rose-400 mt-1">
+                {formatBDT(salaryCalculation.totalPaidOrReceived)}
+              </div>
+              <span className="text-[10px] text-slate-400 block mt-0.5">
+                {isBn
+                  ? `অগ্রিম: ${formatBDT(salaryCalculation.totalAdvances)} · বিল: ${formatBDT(salaryCalculation.ownOfficeReimbursedTotal)}`
+                  : `Advance: ${formatBDT(salaryCalculation.totalAdvances)} · Reimb: ${formatBDT(salaryCalculation.ownOfficeReimbursedTotal)}`}
+              </span>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 shadow-xs">
+              <span className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 block">
+                {salaryCalculation.netRemaining >= 0
+                  ? isBn
+                    ? 'এখনো পাবো (অবশিষ্ট প্রাপ্য)'
+                    : 'Net Still Receivable'
+                  : isBn
+                  ? 'অতিরিক্ত অগ্রিম নেওয়া'
+                  : 'Excess Advance Taken'}
+              </span>
+              <div
+                className={`text-lg sm:text-xl font-extrabold font-mono tabular-nums mt-1 ${
+                  salaryCalculation.netRemaining >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatBDT(Math.abs(salaryCalculation.netRemaining))}
+              </div>
+              <span className="text-[10px] text-emerald-700/80 dark:text-emerald-400/80 block mt-0.5">
+                {formatMonthLabel(selectedSalaryMonth, isBn)}
+              </span>
             </div>
           </div>
 
@@ -1112,7 +1304,7 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
               </div>
             </div>
 
-            {/* Column 2: Own-Money Office Expenses Included */}
+            {/* Column 2: Own-Money Office Expenses Included (Full Monthly Costing) */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -1120,28 +1312,61 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                   <span>{isBn ? 'নিজের টাকায় অফিস খরচ' : 'Own-Money Office Exp'}</span>
                 </h3>
                 <span className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400">
-                  + {formatBDT(salaryCalculation.ownOfficeExpenseTotal)}
+                  {formatBDT(salaryCalculation.ownOfficeSpentTotal)}
                 </span>
               </div>
 
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
                 {periodOwnOfficeExpenses.map((tx) => {
-                  const pending = Math.max(0, Number(tx.amount || 0) - Number(tx.reimbursed_amount || 0));
+                  const amt = Number(tx.amount || 0);
+                  const reimb = Number(tx.reimbursed_amount || 0);
+                  const pending = Math.max(0, amt - reimb);
+                  const isCleared = pending <= 0;
                   return (
                     <div
                       key={tx.id}
                       className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-2"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-                          {tx.description}
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                            {tx.description}
+                          </span>
+                          <span
+                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                              isCleared
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                : 'bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300'
+                            }`}
+                          >
+                            {isCleared
+                              ? isBn
+                                ? 'পরিশোধিত'
+                                : 'Paid'
+                              : isBn
+                              ? 'বকেয়া'
+                              : 'Due'}
+                          </span>
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
                           {formatDate(tx.date)} · {tx.category}
+                          {reimb > 0 && pending > 0 && (
+                            <span className="text-emerald-600 dark:text-emerald-400 ml-1">
+                              ({isBn ? `পরিশোধ: ${formatBDT(reimb)}` : `Paid: ${formatBDT(reimb)}`})
+                            </span>
+                          )}
                         </div>
                       </div>
-                      <div className="text-sm font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 shrink-0">
-                        + {formatBDT(pending)}
+                      <div className="text-right shrink-0">
+                        <div
+                          className={`text-sm font-bold font-mono tabular-nums ${
+                            isCleared
+                              ? 'text-slate-400 line-through'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {isCleared ? formatBDT(amt) : `+ ${formatBDT(pending)}`}
+                        </div>
                       </div>
                     </div>
                   );
@@ -1150,8 +1375,8 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
                 {periodOwnOfficeExpenses.length === 0 && (
                   <div className="p-8 text-center text-xs text-slate-400">
                     {isBn
-                      ? 'এই মাসে বকেয়া নিজের টাকায় অফিস খরচ নেই।'
-                      : 'No unpaid own-money office expenses in this period.'}
+                      ? 'এই মাসে নিজের টাকায় অফিস খরচ নেই।'
+                      : 'No own-money office expenses in this period.'}
                   </div>
                 )}
               </div>
@@ -1223,6 +1448,49 @@ export const OfficeExpensesView: React.FC<OfficeExpensesViewProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Office-Cash Costing Section for Selected Month */}
+          {periodOfficeCashExpenses.length > 0 && (
+            <div className="space-y-3 pt-1">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Briefcase className="w-4 h-4 text-sky-500" />
+                  <span>
+                    {isBn
+                      ? `অফিসের টাকায় অফিস কস্টিং (${formatMonthLabel(selectedSalaryMonth, isBn)})`
+                      : `Office-Cash Costing (${formatMonthLabel(selectedSalaryMonth, isBn)})`}
+                  </span>
+                </h3>
+                <span className="text-xs font-mono font-bold text-sky-600 dark:text-sky-400">
+                  {formatBDT(salaryCalculation.officeCashTotal)}
+                </span>
+              </div>
+
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {periodOfficeCashExpenses.map((tx) => (
+                  <div
+                    key={tx.id}
+                    className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                        {tx.description}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {formatDate(tx.date)} · {tx.category} ·{' '}
+                        <span className="text-sky-600 dark:text-sky-400">
+                          {isBn ? 'অফিস ফান্ড (বেতনে যোগ হবে না)' : 'Office Cash (Excluded from salary)'}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-sm font-bold font-mono tabular-nums text-sky-600 dark:text-sky-400 shrink-0">
+                      {formatBDT(tx.amount)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Historical Salary Adjustments if any exist */}
           {salaryAdjustments.length > 0 && (

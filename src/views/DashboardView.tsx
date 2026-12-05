@@ -42,69 +42,135 @@ interface DashboardViewProps {
 
 type DateFilterOption = 'all' | 'today' | 'yesterday' | 'week' | 'month' | 'last_month' | 'custom';
 
+function getDhakaDateBounds() {
+  const now = new Date();
+  const dhakaToday = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+
+  const [yStr, mStr, dStr] = dhakaToday.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr) - 1;
+  const d = Number(dStr);
+  const baseDate = new Date(y, m, d);
+
+  const fmt = (dt: Date) =>
+    `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+
+  const yesterdayDate = new Date(baseDate);
+  yesterdayDate.setDate(baseDate.getDate() - 1);
+
+  const weekAgoDate = new Date(baseDate);
+  weekAgoDate.setDate(baseDate.getDate() - 6);
+
+  const thisMonthPrefix = `${yStr}-${mStr}`;
+  const lastMonthDate = new Date(y, m - 1, 1);
+  const lastMonthPrefix = `${lastMonthDate.getFullYear()}-${String(lastMonthDate.getMonth() + 1).padStart(2, '0')}`;
+
+  return {
+    today: dhakaToday,
+    yesterday: fmt(yesterdayDate),
+    weekAgo: fmt(weekAgoDate),
+    thisMonthPrefix,
+    lastMonthPrefix,
+  };
+}
+
 export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenAddTransaction,
   onSelectView,
   onEditTransaction,
 }) => {
-  const { summary, transactions, categories, borrowings, lendings, accounts } = useFinance();
+  const { summary, transactions, borrowings, lendings, accounts } = useFinance();
   const { t, isBn } = useLanguage();
 
   const [dateFilter, setDateFilter] = useState<DateFilterOption>('month');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
 
-  // Date filtering logic
+  const periodLabel = useMemo(() => {
+    switch (dateFilter) {
+      case 'today':
+        return isBn ? 'আজ' : 'Today';
+      case 'yesterday':
+        return isBn ? 'গতকাল' : 'Yesterday';
+      case 'week':
+        return isBn ? 'চলতি সপ্তাহ' : 'This Week';
+      case 'month':
+        return isBn ? 'চলতি মাস' : 'This Month';
+      case 'last_month':
+        return isBn ? 'গত মাস' : 'Last Month';
+      case 'all':
+        return isBn ? 'সকল সময়' : 'All Time';
+      case 'custom':
+        return isBn ? 'নির্বাচিত সময়' : 'Custom Range';
+    }
+  }, [dateFilter, isBn]);
+
+  // Date filtering logic (strict Asia/Dhaka date boundaries)
   const filteredTransactions = useMemo(() => {
-    const today = getTodayString();
-    const now = new Date();
+    const { today, yesterday, weekAgo, thisMonthPrefix, lastMonthPrefix } = getDhakaDateBounds();
 
-    const yesterdayDate = new Date(now.getTime() - 86400000);
-    const yesterday = `${yesterdayDate.getFullYear()}-${String(yesterdayDate.getMonth() + 1).padStart(2, '0')}-${String(yesterdayDate.getDate()).padStart(2, '0')}`;
-
-    const weekAgoDate = new Date(now.getTime() - 7 * 86400000);
-    const weekAgo = `${weekAgoDate.getFullYear()}-${String(weekAgoDate.getMonth() + 1).padStart(2, '0')}-${String(weekAgoDate.getDate()).padStart(2, '0')}`;
-
-    const thisMonthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-
-    const lastMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const lastMonthPrefix = `${lastMonthDate.getFullYear()}-${String(lastMonthDate.getMonth() + 1).padStart(2, '0')}`;
-
-    return transactions.filter((t) => {
+    return transactions.filter((tx) => {
       if (dateFilter === 'all') return true;
-      if (dateFilter === 'today') return t.date === today;
-      if (dateFilter === 'yesterday') return t.date === yesterday;
-      if (dateFilter === 'week') return t.date >= weekAgo && t.date <= today;
-      if (dateFilter === 'month') return t.date.startsWith(thisMonthPrefix);
-      if (dateFilter === 'last_month') return t.date.startsWith(lastMonthPrefix);
+      if (dateFilter === 'today') return tx.date === today;
+      if (dateFilter === 'yesterday') return tx.date === yesterday;
+      if (dateFilter === 'week') return tx.date >= weekAgo && tx.date <= today;
+      if (dateFilter === 'month') return tx.date.startsWith(thisMonthPrefix);
+      if (dateFilter === 'last_month') return tx.date.startsWith(lastMonthPrefix);
       if (dateFilter === 'custom') {
-        if (customStart && t.date < customStart) return false;
-        if (customEnd && t.date > customEnd) return false;
+        if (customStart && tx.date < customStart) return false;
+        if (customEnd && tx.date > customEnd) return false;
         return true;
       }
       return true;
     });
   }, [transactions, dateFilter, customStart, customEnd]);
 
-  // Dynamic calculations for the filtered period
+  // Dynamic calculations strictly for the filtered period
   const periodStats = useMemo(() => {
     let income = 0;
+    let incomeCount = 0;
     let personalExpense = 0;
+    let personalCount = 0;
     let officeExpense = 0;
+    let officeCount = 0;
+    let ownOfficeExpense = 0;
+    let ownOfficeReimbursed = 0;
 
     filteredTransactions.forEach((tx) => {
-      if (tx.type === 'income') income += Number(tx.amount);
-      if (tx.type === 'personal_expense') personalExpense += Number(tx.amount);
-      if (tx.type === 'office_expense') officeExpense += Number(tx.amount);
+      const amt = Number(tx.amount || 0);
+      if (tx.type === 'income') {
+        income += amt;
+        incomeCount += 1;
+      } else if (tx.type === 'personal_expense') {
+        personalExpense += amt;
+        personalCount += 1;
+      } else if (tx.type === 'office_expense') {
+        officeExpense += amt;
+        officeCount += 1;
+        if (tx.office_fund_source !== 'office_cash') {
+          ownOfficeExpense += amt;
+          ownOfficeReimbursed += Number(tx.reimbursed_amount || 0);
+        }
+      }
     });
 
     const totalExpense = personalExpense + officeExpense;
     const netSavings = income - totalExpense;
+    const pendingOfficeReimbursement = Math.max(0, ownOfficeExpense - ownOfficeReimbursed);
 
     return {
       income,
+      incomeCount,
       personalExpense,
+      personalCount,
       officeExpense,
+      officeCount,
+      pendingOfficeReimbursement,
       totalExpense,
       netSavings,
     };
@@ -253,23 +319,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        {/* Total Income */}
+        {/* Total Income (Period-Filtered) */}
         <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] sm:text-xs font-semibold text-slate-500">{t('totalIncome')}</span>
+            <span className="text-[11px] sm:text-xs font-semibold text-slate-500">
+              {dateFilter === 'all' ? t('totalIncome') : isBn ? `আয় (${periodLabel})` : `Income (${periodLabel})`}
+            </span>
             <div className="w-7 h-7 rounded-lg bg-teal-50 dark:bg-teal-950/50 flex items-center justify-center text-teal-600 dark:text-teal-400">
               <TrendingUp className="w-4 h-4" />
             </div>
           </div>
           <div className="mt-2 text-lg sm:text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-            {formatBDT(summary.totalIncome)}
+            {formatBDT(periodStats.income)}
           </div>
-          <div className="mt-1 text-[10px] text-slate-400">
-            {isBn ? 'নির্বাচিত:' : 'Selected:'} <span className="font-semibold text-slate-700 dark:text-slate-300">{formatBDT(periodStats.income)}</span>
+          <div className="mt-1 text-[10px] text-slate-400 truncate">
+            {isBn
+              ? `${periodStats.incomeCount}টি এন্ট্রি · ${periodLabel}`
+              : `${periodStats.incomeCount} ${periodStats.incomeCount === 1 ? 'entry' : 'entries'} · ${periodLabel}`}
           </div>
         </div>
 
-        {/* Personal Expenses */}
+        {/* Personal Expenses (Period-Filtered) */}
         <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] sm:text-xs font-semibold text-slate-500">{t('personalExpenses')}</span>
@@ -278,14 +348,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
           <div className="mt-2 text-lg sm:text-2xl font-bold font-mono tabular-nums text-rose-600 dark:text-rose-400">
-            {formatBDT(summary.totalPersonalExpenses)}
+            {formatBDT(periodStats.personalExpense)}
           </div>
-          <div className="mt-1 text-[10px] text-slate-400">
-            {isBn ? 'নির্বাচিত:' : 'Selected:'} <span className="font-semibold text-slate-700 dark:text-slate-300">{formatBDT(periodStats.personalExpense)}</span>
+          <div className="mt-1 text-[10px] text-slate-400 truncate">
+            {isBn
+              ? `${periodStats.personalCount}টি খরচ · ${periodLabel}`
+              : `${periodStats.personalCount} ${periodStats.personalCount === 1 ? 'item' : 'items'} · ${periodLabel}`}
           </div>
         </div>
 
-        {/* Office Expenses */}
+        {/* Office Expenses (Period-Filtered) */}
         <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] sm:text-xs font-semibold text-slate-500">{t('officeExpenses')}</span>
@@ -294,10 +366,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
           <div className="mt-2 text-lg sm:text-2xl font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400">
-            {formatBDT(summary.totalOfficeExpenses)}
+            {formatBDT(periodStats.officeExpense)}
           </div>
           <div className="mt-1 text-[10px] text-slate-400 truncate">
-            {isBn ? 'বকেয়া ক্লেইম:' : 'Pending Reimb:'} <span className="font-semibold text-amber-600">{formatBDT(summary.pendingOfficeReimbursement)}</span>
+            {isBn ? 'বকেয়া ক্লেইম:' : 'Pending Reimb:'}{' '}
+            <span className="font-semibold text-amber-600">{formatBDT(periodStats.pendingOfficeReimbursement)}</span>
           </div>
         </div>
 
@@ -564,7 +637,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">{t('recentActivity')}</h3>
               <p className="text-[11px] text-slate-500">
-                {isBn ? 'আপনার লেজারের সর্বশেষ লিপিবদ্ধ লেনদেনসমূহ' : 'Latest records in your transaction ledger'}
+                {isBn ? `${periodLabel}-এর সাম্প্রতিক লেনদেনসমূহ` : `Latest records in ${periodLabel}`}
               </p>
             </div>
             <button
@@ -576,7 +649,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div className="flex-1 space-y-2 overflow-y-auto max-h-80">
-            {transactions.slice(0, 6).map((tx) => {
+            {filteredTransactions.slice(0, 6).map((tx) => {
               const isIncome = tx.type === 'income';
               const isOffice = tx.type === 'office_expense';
 
@@ -638,9 +711,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               );
             })}
 
-            {transactions.length === 0 && (
+            {filteredTransactions.length === 0 && (
               <div className="p-8 text-center text-xs text-slate-400">
-                {t('noTransactionsYet')}
+                {isBn ? `${periodLabel}-এ কোনো লেনদেন পাওয়া যায়নি` : `No transactions recorded for ${periodLabel}`}
               </div>
             )}
           </div>
